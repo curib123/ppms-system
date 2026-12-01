@@ -1,5 +1,7 @@
 /** Encrypted local vault and durable, original-author synchronization. No bearer token is stored. */
 import { createUuid as uuid } from './uuid.js';
+import { offlineGrantAccess, NEW_PASSPHRASE_MIN_LENGTH } from './offline-access.js';
+export { NEW_PASSPHRASE_MIN_LENGTH } from './offline-access.js';
 
 export const SyncStatus = Object.freeze({SAVED_LOCALLY:'SAVED_LOCALLY',PENDING_SYNC:'PENDING_SYNC',SYNCING:'SYNCING',SYNCED:'SYNCED',FAILED:'FAILED',CONFLICT:'CONFLICT'});
 const DB_NAME = 'ppms-offline-v1';
@@ -72,6 +74,9 @@ export class OfflineStore {
         catch {db.close(); throw message('OFFLINE_UNLOCK_FAILED');}
         return new OfflineStore(db,userId,key);
       }
+      if (secret.normalize('NFKC').length < NEW_PASSPHRASE_MIN_LENGTH) {
+        db.close(); throw message('NEW_OFFLINE_PASSPHRASE_MINIMUM_12_CHARACTERS');
+      }
       const salt=crypto.getRandomValues(new Uint8Array(16)); const key=await derive(secret,salt,KDF_ITERATIONS);
       meta={userId,salt:encode64(salt),iterations:KDF_ITERATIONS,createdAt:new Date().toISOString(),check:await encrypt(key,{value:'PPMS_VAULT_V1'},`vault:${userId}`)};
       const tx=transaction(db,'vaults','readwrite'); tx.objectStore('vaults').add(meta); await complete(tx);
@@ -125,6 +130,24 @@ export class OfflineStore {
     this.assertUnlocked(); const rows=await result(transaction(this.db,'entries').objectStore('entries').index('scope').getAll(`${this.userId}:${kind}`));
     return Promise.all(rows.map(row=>decrypt(this.key,row,row.key)));
   }
+  async offlineAccess(ppmFormId,{context,now=Date.now()}={}) {
+    this.assertUnlocked();
+    const saved=await this.get('settings',`context:${ppmFormId}`)
+      || await this.get('settings',`form-context:${ppmFormId}`);
+    const grant=await this.get('grants',ppmFormId) || saved?.grant || context?.grant;
+    return offlineGrantAccess(grant,{userId:this.userId,ppmFormId,context:saved?.accessRevoked?saved:(context || saved),now});
+  }
+  async assertFormAccess(ppmFormId,options) {
+    const access=await this.offlineAccess(ppmFormId,options);
+    if(!access.allowed)throw message(access.code,{ppmFormId,expiresAt:access.expiresAt});
+    return access;
+  }
+  async storageStatus() {
+    const storage=globalThis.navigator?.storage;
+    const estimate=storage?.estimate ? await storage.estimate().catch(()=>({})) : {};
+    const persistent=storage?.persisted ? await storage.persisted().catch(()=>this.persistent) : this.persistent;
+    return {persistent,usage:estimate.usage ?? null,quota:estimate.quota ?? null};
+  }
   async write(puts=[],removes=[]) {
     this.assertUnlocked();
     // Encrypt before opening the transaction. Crypto awaits cannot accidentally auto-commit half a queue update.
@@ -170,6 +193,7 @@ export class OfflineStore {
       const input=clone(supplied); const userId=input.userId || context.userId || context.user?.id || this.userId;
       if(userId!==this.userId) throw message('ORIGINAL_AUTHOR_MISMATCH');
       if(!context.ppmFormId || !context.deviceId || !Number.isInteger(Number(context.leaseVersion))) throw message('DEVICE_ASSIGNMENT_REQUIRED');
+      await this.assertFormAccess(context.ppmFormId,{context});
       if(!input.recordId) throw message('RECORD_ID_REQUIRED');
       const form=await this.get('forms',context.ppmFormId);
       const permission=input.operationType==='CREATE_DRAFT'?'canCreate':'canEdit';
@@ -251,6 +275,7 @@ export class SyncEngine {
     await this.store.exclusive(async()=>{
       const old=await this.store.get('settings',`context:${context.ppmFormId}`);
       const puts=[{kind:'settings',id:`context:${context.ppmFormId}`,value:this.context}];
+      if(context.grant)puts.push({kind:'grants',id:context.ppmFormId,value:context.grant});
       if(old && scopeKey(old)!==scopeKey(this.context))puts.push({kind:'settings',id:`needsBootstrap:${context.ppmFormId}`,value:true});
       await this.store.write(puts);
     });
@@ -261,6 +286,7 @@ export class SyncEngine {
   notify(status,details={}){this.onStatus({status,ppmFormId:this.context?.ppmFormId,...details});}
   start(){this.stopped=false;globalThis.addEventListener?.('online',this.online);this.schedule(1000);}
   stop(){this.stopped=true;clearTimeout(this.timer);globalThis.removeEventListener?.('online',this.online);}
+  async stopAndWait(){this.stop();if(this.running)await this.running.catch(()=>{});}
   schedule(delay=15000){clearTimeout(this.timer);if(!this.stopped)this.timer=setTimeout(()=>this.sync().catch(()=>{}),delay);}
   async bootstrap() {
     const c=this.requireContext();let pageToken;const snapshotId=uuid();
@@ -443,7 +469,7 @@ export class SyncEngine {
     // Refresh only this authenticated author's grant. Never substitute another user's proof.
     const grant=await this.call('/sync/grants',logicalContext(c));
     if(grant.userId!==this.store.userId)throw message('ORIGINAL_AUTHOR_MISMATCH');
-    this.context={...c,authorProof:grant.authorProof,maxBatchSize:batchLimit(grant.maxBatchSize ?? c.maxBatchSize)};await this.store.put('grants',c.ppmFormId,grant);
+    this.context={...this.context,grant,authorProof:grant.authorProof,maxBatchSize:batchLimit(grant.maxBatchSize ?? this.context.maxBatchSize)};await this.store.put('grants',c.ppmFormId,grant);
     await this.store.put('settings',`context:${c.ppmFormId}`,this.context);
     for(let count=0;count<100;count++){
       let batch=await this.sealBatch();if(!batch)break;
@@ -536,6 +562,7 @@ export class SyncEngine {
     if(!reviewed || typeof reason!=='string' || !reason.trim() || !Number.isInteger(baseRevisionNo) || baseRevisionNo<0)throw message('EXPLICIT_RECONCILIATION_REQUIRED');
     const c=this.requireContext();
     return this.store.exclusive(async()=>{
+      await this.store.assertFormAccess(c.ppmFormId,{context:c});
       const old=await this.store.get('queue',id);
       if(!old || old.resolved || old.mutation.userId!==this.store.userId || old.context.ppmFormId!==c.ppmFormId)throw message('MUTATION_NOT_RECONCILABLE');
       const unattempted=!old.batchId && old.status===SyncStatus.FAILED && old.error==='DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED';

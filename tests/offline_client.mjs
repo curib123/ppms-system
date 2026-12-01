@@ -8,7 +8,7 @@ import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 let playwright;if(!process.argv.includes('--node')){try{playwright=require(process.env.PLAYWRIGHT_MODULE || 'playwright');}catch{playwright=require('/opt/codex/cua_node/lib/node_modules/playwright');}}
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const server=createServer(async(req,res)=>{if(['/offline.js','/uuid.js'].includes(req.url)){res.setHeader('Content-Type','application/javascript');res.end(await readFile(resolve(root,'public/assets/ppms'+req.url)));}else{res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>PPMS offline regression</title>');}});
+const server=createServer(async(req,res)=>{if(/^\/[a-z][a-z0-9-]*\.js$/.test(req.url)){res.setHeader('Content-Type','application/javascript');res.end(await readFile(resolve(root,'public/assets/ppms'+req.url)));}else{res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>PPMS offline regression</title>');}});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 let browser;
 try{
@@ -30,8 +30,11 @@ try{
     const rejects=async(name,work,code)=>{try{await work();throw new Error(name+' did not reject');}catch(e){if(e.code!==code)throw e;tests.push(name);}};
     const uuidV4=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     check('UUID compatibility is exercised with native randomUUID unavailable',typeof crypto.randomUUID==='undefined' && typeof crypto.getRandomValues==='function');
+    const grantFor=context=>({kind:'author',userId:context.userId,ppmFormId:context.ppmFormId,deviceId:context.deviceId,leaseVersion:context.leaseVersion,issuedAt:Math.floor(Date.now()/1000),expiresAt:Math.floor(Date.now()/1000)+3600,authorProof:'fixture-signed-grant'});
+    const authorize=async(store,context)=>{context.grant=grantFor(context);await store.put('grants',context.ppmFormId,context.grant);};
     const c={user:{id:'test-offline-user'},userId:'test-offline-user',deviceId:'device-1',leaseVersion:1,ppmFormId:'form-1',deviceToken:'device-secret',authorProof:'author-proof',plantTimezone:'Asia/Manila',editorSessionId:'editor-main'};
     let store=await OfflineStore.open({userId:c.user.id,passphrase:'offline test passphrase'});
+    await authorize(store,c);
     await store.saveDraft({id:'record-a',ppmFormId:c.ppmFormId,editorSessionId:c.editorSessionId,dataJson:{secret:'production-private'}});
     const a=await store.queueMutation(c,{recordId:'record-a',operationType:'CREATE_DRAFT',baseRevisionNo:0,templateVersionId:'version-1',dataJson:{secret:'production-private'}});
     check('Offline queue generates a secure v4 mutation ID without randomUUID',uuidV4.test(a.mutationId));
@@ -58,12 +61,12 @@ try{
     await engine.applyBatch(sealed,{id:sealed.id,results:[{clientMutationId:a.mutationId,status:'APPLIED',receiptId:'durable-r1',recordId:'record-a',revisionNo:1}]});
     check('Earlier receipt cannot mark newer edit synced',(await store.get('records','record-a')).status==='PENDING_SYNC' && (await store.get('records','record-a')).dataJson.secret==='newer-local-edit');
     const lostStore=await OfflineStore.open({userId:'lost-response',passphrase:'another safe passphrase'});
-    const lc={...c,user:{id:'lost-response'},userId:'lost-response'};
+    const lc={...c,user:{id:'lost-response'},userId:'lost-response'};await authorize(lostStore,lc);
     await lostStore.saveDraft({id:'lost-record',ppmFormId:c.ppmFormId,dataJson:{count:5}});
     await lostStore.queueMutation(lc,{recordId:'lost-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{count:5}});
     const received=[];let committed=0;let response;let lose=true;const statuses=[];
     const lostEngine=new SyncEngine({store:lostStore,onStatus:event=>statuses.push(event.status),request:async(path,{body})=>{
-      if(path==='/sync/grants')return {userId:'lost-response',authorProof:'fresh-proof'};
+      if(path==='/sync/grants')return grantFor(lc);
       if(path==='/sync/batches'){
         received.push(JSON.stringify(body));if(!response){committed++;response={id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'server-receipt',recordId:m.recordId,revisionNo:1}))};}
         if(lose){lose=false;throw new TypeError('Network response lost');}return response;
@@ -83,7 +86,7 @@ try{
     const merged=mergeProjection(pending,deleted,'32');
     check('Remote deletion preserves local work as conflict',merged.dataJson.value===99 && merged.status==='CONFLICT' && merged.remoteDeleted===true);
     const bases=await OfflineStore.open({userId:'base-lineage',passphrase:'base lineage passphrase'});
-    const ac={...c,user:{id:'base-lineage'},userId:'base-lineage',editorSessionId:'tab-a'};
+    const ac={...c,user:{id:'base-lineage'},userId:'base-lineage',editorSessionId:'tab-a'};await authorize(bases,ac);
     const ae=new SyncEngine({store:bases,request:async()=>{throw new Error('Unexpected network');}});await ae.configure(ac);
     const original=(id,form='form-1',revision=1,value='original')=>({record:{id,ppmFormId:form,currentRevisionNo:revision},revision:{revisionNo:revision,dataJson:{value}}});
     await bases.put('records','remote-race',mergeProjection(null,original('remote-race'),'1'));
@@ -102,14 +105,14 @@ try{
     await ae.applyBatch(ab,{id:ab.id,results:[{clientMutationId:aq.mutationId,status:'APPLIED',receiptId:'tab-a-receipt',recordId:'tab-race',revisionNo:2}]});
     const afterA=await bases.get('records','tab-race');
     check('Own receipt does not rebase another tabs stale draft',afterA.localBaseRevisionNo===1 && afterA.serverRevisionNo===2 && afterA.dataJson.value==='tab B' && afterA.status==='PENDING_SYNC');
-    const cc={...ac,ppmFormId:'form-lineage',editorSessionId:'tab-c'};await ae.configure(cc);
+    const cc={...ac,ppmFormId:'form-lineage',editorSessionId:'tab-c'};await authorize(bases,cc);await ae.configure(cc);
     await bases.put('records','own-lineage',mergeProjection(null,original('own-lineage','form-lineage'),'4'));
     await bases.saveDraft({id:'own-lineage',ppmFormId:cc.ppmFormId,editorSessionId:'tab-c',localBaseRevisionNo:1,dataJson:{value:'first local'}});
     const cq=await bases.queueMutation(cc,{recordId:'own-lineage',operationType:'UPDATE_DRAFT',dataJson:{value:'first local'}});const cb=await ae.sealBatch();
     await bases.saveDraft({id:'own-lineage',ppmFormId:cc.ppmFormId,editorSessionId:'tab-c',localBaseRevisionNo:1,dataJson:{value:'later same editor'}});
     await ae.applyBatch(cb,{id:cb.id,results:[{clientMutationId:cq.mutationId,status:'APPLIED',receiptId:'own-receipt',recordId:'own-lineage',revisionNo:2}]});
     check('Own receipt advances a proven same-editor descendant safely',(await bases.get('records','own-lineage')).localBaseRevisionNo===2 && (await bases.get('records','own-lineage')).status==='SAVED_LOCALLY');
-    const dc={...ac,ppmFormId:'form-direct'};await ae.configure(dc);
+    const dc={...ac,ppmFormId:'form-direct'};await authorize(bases,dc);await ae.configure(dc);
     await bases.put('records','direct-tab',mergeProjection(null,original('direct-tab','form-direct'),'5'));
     const dq=await bases.queueMutation(dc,{recordId:'direct-tab',operationType:'UPDATE_DRAFT',baseRevisionNo:1,dataJson:{value:'direct A'}});const dbatch=await ae.sealBatch();
     await bases.queueMutation({...dc,editorSessionId:'tab-b'},{recordId:'direct-tab',operationType:'UPDATE_DRAFT',baseRevisionNo:1,dataJson:{value:'direct B'}});
@@ -123,9 +126,9 @@ try{
     check('Freshly loaded draft can continue in a new editor session',resumed.editorSessionId==='tab-b' && resumed.localEditVersion>protectedDraft.localEditVersion);
     await bases.lock();
     const limits=await OfflineStore.open({userId:'batch-limits',passphrase:'batch size passphrase'});
-    const limitContext={...c,user:{id:'batch-limits'},userId:'batch-limits',maxBatchSize:2};const limitRequests=[];
+    const limitContext={...c,user:{id:'batch-limits'},userId:'batch-limits',maxBatchSize:2};await authorize(limits,limitContext);const limitRequests=[];
     const limitEngine=new SyncEngine({store:limits,request:async(path,{body})=>{
-      if(path==='/sync/grants')return {userId:'batch-limits',authorProof:'grant',maxBatchSize:2};
+      if(path==='/sync/grants')return {...grantFor(limitContext),maxBatchSize:2};
       if(path==='/sync/batches'){
         limitRequests.push(structuredClone(body));
         if(body.mutations.length>1)throw Object.assign(new Error('INVALID_BATCH_SIZE'),{error:'INVALID_BATCH_SIZE',status:422,details:{accepted:false,maxBatchSize:1}});
@@ -143,7 +146,7 @@ try{
     await limits.lock();
     const bs=await OfflineStore.open({userId:'bootstrap-user',passphrase:'bootstrap passphrase'});
     let pages=0,acks=0,ackSawDurable=false;
-    const bc={...c,user:{id:'bootstrap-user'},userId:'bootstrap-user'};
+    const bc={...c,user:{id:'bootstrap-user'},userId:'bootstrap-user'};await authorize(bs,bc);
     const snapshot={record:{id:'snapshot-record',ppmFormId:'form-1',currentRevisionNo:1},revision:{revisionNo:1,dataJson:{value:9}}};
     const be=new SyncEngine({store:bs,request:async(path,{body})=>{
       if(path==='/sync/bootstrap'){pages++;check('Partial bootstrap did not acknowledge prematurely',acks===0);return {form:{id:'form-1'},areaAssignments:[],personnel:[],connections:[],templates:[],records:pages===1?[snapshot]:[],hasMore:pages===1,pageToken:pages===1?'page-two':null,sources:[{sourcePpmFormId:'form-1',sequence:'10',outputs:[],...(pages===2?{cursorToken:'proof-10'}:{})}]};}
@@ -158,7 +161,7 @@ try{
     try{await bs.queueMutation(bc,{recordId:'quota-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{a:1}});}catch{}
     bs.write=write;check('Failed local transaction cannot pretend queued success',(await bs.list('queue')).length===beforeQueue && await bs.get('records','quota-record')===null);
     const rejectedStore=await OfflineStore.open({userId:'reject-user',passphrase:'rejection test passphrase'});
-    const rc={...c,user:{id:'reject-user'},userId:'reject-user'};
+    const rc={...c,user:{id:'reject-user'},userId:'reject-user'};await authorize(rejectedStore,rc);
     const re=new SyncEngine({store:rejectedStore,request:async()=>{throw new Error('Unexpected network');}});await re.configure(rc);
     await rejectedStore.saveDraft({id:'rejected-record',ppmFormId:c.ppmFormId,dataJson:{value:'local'}});
     const qr=await rejectedStore.queueMutation(rc,{recordId:'rejected-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:'local'}});
@@ -170,8 +173,8 @@ try{
     await rejects('Completed reconciliation cannot enqueue twice',()=>re.requeueRejected(qr.mutationId,{baseRevisionNo:0,reason:'again',reviewed:true}),'MUTATION_NOT_RECONCILABLE');
     const multi=await OfflineStore.open({userId:'multi-user',passphrase:'multi form passphrase'});
     const mc={...c,user:{id:'multi-user'},userId:'multi-user'};const mc2={...mc,ppmFormId:'form-2'};const sent=[];
-    const me=new SyncEngine({store:multi,request:async(path,{body})=>{if(path==='/sync/grants')return{userId:'multi-user',authorProof:'fresh'};if(path==='/sync/batches'){sent.push(body.ppmFormId);return{id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'receipt-'+m.recordId,recordId:m.recordId,revisionNo:1}))};}throw new Error(path);}});
-    for(const context of [mc,mc2]){await multi.put('forms',context.ppmFormId,{id:context.ppmFormId});await me.configure(context);await multi.saveDraft({id:'record-'+context.ppmFormId,ppmFormId:context.ppmFormId,dataJson:{value:1}});await multi.queueMutation(context,{recordId:'record-'+context.ppmFormId,operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:1}});}
+    const me=new SyncEngine({store:multi,request:async(path,{body})=>{if(path==='/sync/grants')return grantFor(me.context);if(path==='/sync/batches'){sent.push(body.ppmFormId);return{id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'receipt-'+m.recordId,recordId:m.recordId,revisionNo:1}))};}throw new Error(path);}});
+    for(const context of [mc,mc2]){await authorize(multi,context);await multi.put('forms',context.ppmFormId,{id:context.ppmFormId});await me.configure(context);await multi.saveDraft({id:'record-'+context.ppmFormId,ppmFormId:context.ppmFormId,dataJson:{value:1}});await multi.queueMutation(context,{recordId:'record-'+context.ppmFormId,operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:1}});}
     await me.configure(mc);await me.sync();
     check('Reconnect synchronizes pending records across form contexts',new Set(sent).size===2 && (await multi.listRecords()).every(r=>r.status==='SYNCED'));
     check('Multi-form synchronization restores active editor context',me.context.ppmFormId===mc.ppmFormId);
@@ -189,6 +192,24 @@ try{
     const restored=await OfflineStore.restore(recoveryCopy,'restore safe passphrase');
     check('Encrypted recovery restores original durable contents',(await restored.get('settings','sample')).value==='recovery-private');
     await rejects('Recovery refuses to overwrite existing local work',()=>OfflineStore.restore(recoveryCopy,'restore safe passphrase'),'EXISTING_VAULT_MUST_NOT_BE_OVERWRITTEN');
+    const accessStore=await OfflineStore.open({userId:'access-user',passphrase:'access policy test phrase'});
+    const accessContext={...c,userId:'access-user',user:{id:'access-user'},ppmFormId:'access-form'};
+    await accessStore.saveDraft({id:'expiry-draft',ppmFormId:accessContext.ppmFormId,dataJson:{work:'must survive expiry'}});
+    await rejects('Legacy cache without grant requires online renewal',()=>accessStore.assertFormAccess(accessContext.ppmFormId),'OFFLINE_GRANT_REQUIRED');
+    await authorize(accessStore,accessContext);
+    check('A current grant allows its assigned user and form',(await accessStore.assertFormAccess(accessContext.ppmFormId,{context:accessContext})).allowed);
+    await rejects('A grant cannot authorize a different device lease',()=>accessStore.assertFormAccess(accessContext.ppmFormId,{context:{...accessContext,leaseVersion:2}}),'OFFLINE_ACCESS_SCOPE_CHANGED');
+    const expired={...accessContext.grant,issuedAt:Math.floor(Date.now()/1000)-7200,expiresAt:Math.floor(Date.now()/1000)-1};
+    await accessStore.put('grants',accessContext.ppmFormId,expired);
+    await rejects('Expired access blocks new mutations',()=>accessStore.queueMutation(accessContext,{recordId:'expiry-draft',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{work:'must survive expiry'}}),'OFFLINE_ACCESS_EXPIRED');
+    check('Expired access retains encrypted recovery and unsent work',(await accessStore.exportVault()).entries.length>0 && (await accessStore.get('records','expiry-draft')).dataJson.work==='must survive expiry' && (await accessStore.list('queue')).length===0);
+    await authorize(accessStore,accessContext);
+    await accessStore.queueMutation(accessContext,{recordId:'expiry-draft',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{work:'must survive expiry'}});
+    check('Online renewal permits the preserved draft to queue',(await accessStore.list('queue')).length===1);
+    await accessStore.put('grants',accessContext.ppmFormId,{revoked:true});
+    await rejects('An observed revocation overrides cached context grants',()=>accessStore.assertFormAccess(accessContext.ppmFormId,{context:accessContext}),'OFFLINE_ACCESS_REVOKED');
+    await rejects('New vaults require a longer unlock passphrase',()=>OfflineStore.open({userId:'short-new',passphrase:'old-eight'}),'NEW_OFFLINE_PASSPHRASE_MINIMUM_12_CHARACTERS');
+    await accessStore.lock();
     await restored.lock();await rejectedStore.lock();await multi.lock();
     await store.lock();await lostStore.lock();await bs.lock();
     return {passed:tests.length,tests};
