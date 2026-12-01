@@ -180,17 +180,41 @@ def cleanup(operator):
         raise
 
 
+def report(operator):
+    """Read-only capacity evidence. InnoDB row counts are estimates, not record totals."""
+    rows = operator.sql("SELECT TABLE_NAME,COALESCE(TABLE_ROWS,0),COALESCE(DATA_LENGTH,0),COALESCE(INDEX_LENGTH,0) "
+        "FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' "
+        "ORDER BY COALESCE(DATA_LENGTH,0)+COALESCE(INDEX_LENGTH,0) DESC,TABLE_NAME")
+    tables = []
+    for line in rows.splitlines():
+        name, count, data_bytes, index_bytes = line.split('\t')
+        tables.append({'table': name, 'estimatedRows': int(count), 'dataBytes': int(data_bytes), 'indexBytes': int(index_bytes)})
+    cursors = operator.sql('SELECT COUNT(*),COALESCE(MIN(updatedAt),\'none\'),COALESCE(MIN(lastEventSequence),0) FROM SyncFormPullCursor').split('\t')
+    return {'status': 'reported', 'readOnly': True, 'rowCountsAreEstimates': True, 'tables': tables,
+        'totalBytes': sum(row['dataBytes'] + row['indexBytes'] for row in tables),
+        'cursorSummary': {'count': int(cursors[0]), 'oldestAcknowledgementAt': cursors[1], 'lowestSequence': int(cursors[2])},
+        'retention': 'Preserve revisions, trace links, receipts, audits and change events. No destructive retention policy is applied.'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('cleanup')
+    actions.add_parser('report', help='Read-only storage estimates and cursor age; no cleanup or job row')
     save = actions.add_parser('backup'); save.add_argument('--output', required=True)
     load = actions.add_parser('restore'); load.add_argument('--input', required=True); load.add_argument('--target', required=True); load.add_argument('--sha256', required=True)
     args = parser.parse_args()
     try:
         with client_config() as config:
             operator = Operator(config, os.environ.get('DB_DATABASE'))
-            result = backup(operator, args.output) if args.action == 'backup' else restore(operator, args.input, args.target, args.sha256) if args.action == 'restore' else cleanup(operator)
+            if args.action == 'backup':
+                result = backup(operator, args.output)
+            elif args.action == 'restore':
+                result = restore(operator, args.input, args.target, args.sha256)
+            elif args.action == 'report':
+                result = report(operator)
+            else:
+                result = cleanup(operator)
         print(json.dumps(result, indent=2))
         return 0
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:

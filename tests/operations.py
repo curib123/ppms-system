@@ -85,6 +85,16 @@ class OperationalChecks(unittest.TestCase):
         self.operation('backup', '--output', str(path), success=False)
         self.assertFalse(path.exists())
 
+    def test_04_capacity_report_is_read_only(self):
+        jobs = sql('SELECT COUNT(*) FROM SystemJobRun')
+        audits = sql('SELECT COUNT(*) FROM AuditLog')
+        report = self.operation('report')
+        self.assertTrue(report['readOnly'])
+        self.assertTrue(report['rowCountsAreEstimates'])
+        self.assertIn('SyncMutationReceipt', [row['table'] for row in report['tables']])
+        self.assertEqual(jobs, sql('SELECT COUNT(*) FROM SystemJobRun'))
+        self.assertEqual(audits, sql('SELECT COUNT(*) FROM AuditLog'))
+
 
 if __name__ == '__main__':
     unittest.main(argv=[__file__] + TEST_ARGS, verbosity=2)
