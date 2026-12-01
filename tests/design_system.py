@@ -55,6 +55,9 @@ def main():
     )
     if generated.returncode:
         errors.append(generated.stdout + generated.stderr)
+    release = subprocess.run([sys.executable, 'scripts/sync_offline_shell.py', '--check'], cwd=ROOT, capture_output=True, text=True)
+    if release.returncode:
+        errors.append(release.stdout + release.stderr)
     if errors:
         for error in sorted(set(errors)):
             print(error, file=sys.stderr)
