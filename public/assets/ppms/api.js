@@ -43,10 +43,10 @@ export class ApiClient {
     }
     return data;
   }
-  async login(username, password) {
+  async login(username, password, otp = "") {
     const result = await this.request("/auth/login", {
       method: "POST",
-      body: { username, password },
+      body: { username, password, ...(otp ? { otp } : {}) },
     });
     this.token = result.token;
     return result.user;
