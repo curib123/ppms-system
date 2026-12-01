@@ -4,6 +4,7 @@ import secrets
 import subprocess
 import unittest
 from datetime import datetime
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import api_integration as harness
@@ -497,6 +498,53 @@ class DomainRegressions(unittest.TestCase):
         historical = self.api('GET', '/records/' + downstream['record']['id'])
         self.assertEqual(historical['traceLinks'][0]['sourceTraceOutputId'], output['id'])
         self.assertEqual(historical['revision']['dataJson']['source'], 'RECOVERY-LOT')
+
+
+    def test_16_record_cursor_is_bound_and_resists_new_row_offset_shifts(self):
+        form = self.new_form({'fields': [{'key': 'value', 'label': 'Value', 'type': 'text'}]})
+        records = [self.record(form, {'value': str(n)}, batchNo='LOT%_' + str(n)) for n in range(4)]
+        ids = sorted(row['record']['id'] for row in records)
+        sql("UPDATE PpmRecord SET updatedAt='2020-01-01 00:00:00' WHERE areaPpmAssignmentId='" + form['assignment'] + "'")
+        params = {'formId': form['form'], 'paging': 'cursor', 'limit': 2}
+        first = self.api('GET', '/records?' + urlencode(params))
+        self.assertIsNone(first['total'])
+        self.assertIsNone(first['nextOffset'])
+        self.assertEqual([row['record']['id'] for row in first['items']], ids[:2])
+        self.assertTrue(first['hasMore'])
+        new = self.record(form, {'value': 'new'}, batchNo='LOTaa')
+        second = self.api('GET', '/records?' + urlencode(dict(params, cursor=first['nextCursor'])))
+        self.assertEqual([row['record']['id'] for row in second['items']], ids[2:])
+        self.assertFalse(second['hasMore'])
+        self.assertNotIn(new['record']['id'], [row['record']['id'] for row in second['items']])
+        mismatch = self.api('GET', '/records?' + urlencode(dict(params, cursor=first['nextCursor'], q='LOT')), expected=409)
+        self.assertEqual(mismatch['error'], 'RECORD_CURSOR_MISMATCH')
+        self.api('GET', '/records?' + urlencode(dict(params, cursor=first['nextCursor'] + 'x')), expected=403)
+        exact = self.api('GET', '/records?' + urlencode({'formId': form['form'], 'q': 'LOT%_1', 'searchMode': 'exact'}))
+        self.assertEqual(exact['total'], 1)
+        prefix = self.api('GET', '/records?' + urlencode({'formId': form['form'], 'q': 'LOT%_', 'searchMode': 'prefix'}))
+        self.assertEqual(prefix['total'], 4)
+        substring = self.api('GET', '/records?' + urlencode({'formId': form['form'], 'q': 'T%_'}))
+        self.assertEqual(substring['total'], 4)
+        self.api('GET', '/records?' + urlencode({'searchMode': 'arbitrary'}), expected=422)
+
+    def test_17_summary_review_keeps_account_attribution_separate_from_labels(self):
+        form = self.new_form({'fields': [{'key': 'value', 'label': 'Value', 'type': 'text'}]})
+        original = self.record(form, {'value': 'review'})
+        reviewed = self.api('POST', '/records/' + original['record']['id'] + '/review', {
+            'status': 'APPROVED', 'baseRevisionNo': 1, 'expectedReviewVersion': 0,
+            'reviewerName': 'Printed reference name', 'reviewerPosition': 'Printed position'})
+        reference = reviewed['reviewReference']
+        self.assertEqual(reference['reviewerName'], 'Printed reference name')
+        self.assertEqual(reference['reviewerAccount']['id'], 'test-admin')
+        self.assertEqual(reference['updatedByAccount']['id'], 'test-admin')
+        self.assertEqual(reference['reviewerAccount']['username'], 'admin')
+        self.assertNotIn('passwordHash', reference['reviewerAccount'])
+        summary = self.api('GET', '/records?formId=' + form['form'])['items'][0]
+        self.assertEqual(summary['reviewReference'], reference)
+        for key in ('record', 'openConflictCount', 'pendingRevalidationCount', 'deleted'):
+            self.assertEqual(summary[key], reviewed[key])
+        self.assertNotIn('dataJson', summary['revision'])
+        self.assertNotIn('traceLinks', summary)
 
 
 if __name__ == '__main__':
