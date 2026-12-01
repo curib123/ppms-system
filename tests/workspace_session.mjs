@@ -12,7 +12,7 @@ globalThis.document = { querySelectorAll: () => [] };
 const checks = [];
 const passphrase = "Synthetic session test passphrase";
 const makeGrant = (userId, formId = "form-a") => ({
-  userId, ppmFormId: formId, deviceId: "device-a", leaseVersion: 1,
+  kind: "author", userId, ppmFormId: formId, deviceId: "device-a", leaseVersion: 1,
   issuedAt: Math.floor(Date.now() / 1000), expiresAt: Math.floor(Date.now() / 1000) + 3600,
   authorProof: "synthetic-signed-author-proof",
 });
