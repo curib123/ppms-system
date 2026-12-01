@@ -132,10 +132,15 @@ export async function closeWorkspaceSession(app, host) {
       await app.flushCurrent?.();
       app.cleanup?.();
       app.cleanup = null;
+      for (const dialog of document.querySelectorAll("dialog.dialog[open]")) dialog.close();
+      host.replaceChildren("Locking workspace…");
+      app.api.cancelPending?.({ exceptScope: "sync" });
+      // The private document is already removed. Give a promptly returned sync
+      // response time to persist its receipt; the engine cancels a stalled one.
       await app.engine?.stopAndWait();
+      app.api.cancelPending?.();
       if (app.api.token) await app.api.logout().catch(() => {});
       await app.store?.lock();
-      for (const dialog of document.querySelectorAll("dialog.dialog[open]")) dialog.close();
       Object.assign(app, {
         store: null, device: null, user: null, engine: null, context: null,
         activeForm: null, forms: [], flushCurrent: null, reloadRecords: null,

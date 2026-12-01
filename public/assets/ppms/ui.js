@@ -105,6 +105,10 @@ export function errorMessage(error) {
       "This browser cannot generate secure record IDs. Use a current browser over HTTPS, then try again.",
     SECURE_OFFLINE_STORAGE_UNAVAILABLE:
       "Encrypted offline storage requires HTTPS or localhost and a browser with Web Crypto and IndexedDB support. Open PPMS using its HTTPS address.",
+    REQUEST_TIMEOUT:
+      "The server response took too long. Your saved request is retained; retry to confirm its result.",
+    REQUEST_CANCELLED:
+      "The request was interrupted. Any saved operation keeps its original identity for reconciliation.",
     OFFLINE_ACCESS_EXPIRED:
       "Offline form access expired. Reconnect and open the form to renew it. Your local work is retained.",
     OFFLINE_GRANT_REQUIRED:

@@ -27,6 +27,7 @@ export function reconnectAccount(app) {
     try {
       const user = await app.api.login(app.user.username, password.value, otp.value.trim());
       password.value = otp.value = "";
+      if (app.closingSession || !d.isConnected) return;
       if (user.id !== app.user.id) {
         app.api.token = null;
         throw new Error("Sign in using the original record author account");
@@ -293,6 +294,7 @@ export async function showMfa(app) {
     for (const button of actions.querySelectorAll("button")) button.disabled = true;
     try {
       const result = await app.api.request(path, { method: "POST", body: { currentPassword: password.value, ...body } });
+      if (app.closingSession || !dialog.isConnected) return;
       await handler(result);
     } catch (error) { showError(error); }
     finally { busy = false; for (const button of actions.querySelectorAll("button")) button.disabled = false; }

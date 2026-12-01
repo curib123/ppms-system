@@ -43,6 +43,14 @@ assert.equal(authorization.context, null);
 checks.push("online permission refresh preserves bootstrap metadata, revokes cached access and retains unsynced data");
 await authStore.lock();
 
+const unsavedHost = { inert: false, content: "recoverable editor", replaceChildren(value) { this.content = value; } };
+const unsaved = { flushCurrent: async () => { throw new Error("local quota failure"); }, cleanup() { throw new Error("Must not discard a failed local save"); } };
+await assert.rejects(closeWorkspaceSession(unsaved, unsavedHost), /local quota failure/);
+assert.equal(unsavedHost.content, "recoverable editor");
+assert.equal(unsavedHost.inert, false);
+assert.equal(unsaved.closingSession, null);
+checks.push("a failed local save keeps the original editor available for recovery instead of discarding its buffered data");
+
 const store = await OfflineStore.open({ userId: "session-lock-race", passphrase });
 const context = makeContext(store.userId);
 await store.saveDraft({ id: "record-a", ppmFormId: context.ppmFormId, editorSessionId: "editor-a", dataJson: { value: "queued" } });
@@ -67,12 +75,13 @@ const session = {
   flushCurrent: () => store.saveDraft({ id: "record-a", ppmFormId: "form-a", editorSessionId: "editor-a", dataJson: { value: "buffered before locking" } }),
   api: { token: "synthetic-memory-token", logout: async () => {} },
 };
-const host = { inert: false };
+const host = { inert: false, content: "private document", replaceChildren(value) { this.content = value; } };
 let finished = false;
 const closing = closeWorkspaceSession(session, host).then(() => { finished = true; });
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.equal(finished, false);
 assert.equal(host.inert, true);
+assert.equal(host.content, "Locking workspace…", "Private contents must be removed while a response is still pending");
 assert.equal((await store.get("records", "record-a")).dataJson.value, "buffered before locking");
 resolveResponse();
 await Promise.all([syncing, closing]);
