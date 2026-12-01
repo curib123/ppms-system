@@ -75,7 +75,9 @@ class Ppms_auth_service
             AND s.expiresAt>UTC_TIMESTAMP(3) AND (s.idleExpiresAt IS NULL OR s.idleExpiresAt>UTC_TIMESTAMP(3)) AND u.accountStatus=\'ACTIVE\'', array(hash('sha256', $matches[1])));
         if (!$user) { throw new Ppms_problem('SESSION_EXPIRED_OR_REVOKED', 401); }
         $this->store->execute('UPDATE AuthSession SET lastSeenAt=UTC_TIMESTAMP(3),
-            idleExpiresAt=LEAST(expiresAt,DATE_ADD(UTC_TIMESTAMP(3),INTERVAL 30 MINUTE)) WHERE id=?', array($user['sessionId']));
+            idleExpiresAt=LEAST(expiresAt,DATE_ADD(UTC_TIMESTAMP(3),INTERVAL 30 MINUTE))
+            WHERE id=? AND revokedAt IS NULL AND expiresAt>UTC_TIMESTAMP(3)
+            AND (lastSeenAt IS NULL OR lastSeenAt<=DATE_SUB(UTC_TIMESTAMP(3),INTERVAL 1 MINUTE))', array($user['sessionId']));
         return $user;
     }
     public function logout($actor)
@@ -121,5 +123,24 @@ class Ppms_auth_service
     public function publicUser($user)
     {
         return array_intersect_key($user, array_flip(array('id', 'username', 'displayName', 'role')));
+    }
+
+    /** Evaluate the same read policy as access() in one query, without caching revocations. */
+    public function visibleFormIds($actor)
+    {
+        $user = $this->user($actor['id']);
+        if ($user['role'] === 'ADMIN') {
+            return array_column($this->store->rows('SELECT id FROM PpmForm ORDER BY id'), 'id');
+        }
+        $reviewer = in_array($user['role'], array('FSQA','SUPERVISOR','PLANT_MANAGER'), TRUE);
+        return array_column($this->store->rows('SELECT f.id FROM PpmForm f WHERE f.status=\'ACTIVE\'
+            AND (EXISTS (SELECT 1 FROM PersonnelPpmAssignment p WHERE p.ppmFormId=f.id AND p.userId=?
+                AND p.isActive=1 AND p.canView=1)
+            OR (?=1 AND EXISTS (SELECT 1 FROM UserAreaAssignment ua
+                JOIN ProductionArea a ON a.id=ua.areaId AND a.status=\'ACTIVE\'
+                JOIN AreaPpmAssignment pa ON pa.areaId=ua.areaId AND pa.ppmFormId=f.id
+                WHERE ua.userId=? AND ua.isActive=1 AND pa.isActive=1
+                AND pa.effectiveFrom<=UTC_TIMESTAMP(3) AND (pa.effectiveTo IS NULL OR pa.effectiveTo>UTC_TIMESTAMP(3)))))
+            ORDER BY f.id', array($user['id'], $reviewer ? 1 : 0, $user['id'])), 'id');
     }
 }
