@@ -36,6 +36,10 @@ def main():
             parser.error('Commit the complete release before packaging so its manifest identifies the exact source.')
     paths = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
     selected = sorted(path for path in paths if path and included(path))
+    untracked = subprocess.check_output(['git', 'ls-files', '--others', '--exclude-standard', '-z'], cwd=ROOT).decode().split('\0')
+    shell_assets = [p.relative_to(ROOT).as_posix() for p in (ROOT / 'public/assets/ppms').glob('*') if p.is_file()]
+    if any(path and included(path) for path in untracked) or not set(shell_assets).issubset(selected):
+        parser.error('Track every runtime file and offline shell asset before packaging; untracked assets would be omitted.')
     if any((ROOT / path).is_symlink() or ROOT not in (ROOT / path).resolve().parents for path in selected):
         parser.error('Runtime release entries must be regular files inside the repository.')
     checksums = {path: hashlib.sha256((ROOT / path).read_bytes()).hexdigest() for path in selected}
