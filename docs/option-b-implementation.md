@@ -110,6 +110,13 @@ separately tested encrypted-recovery procedure. Never downgrade IndexedDB by
 deleting local data. Additive SQL migrations may stay applied during a compatible
 application rollback; do not drop history, evidence or factor tables.
 
+Once any account enrolls in MFA, rollback must also retain an MFA-aware backend.
+The pre-MFA backend ignores `AuthSecondFactor` and would accept password-only
+sign-in even while that table reports MFA enabled. Leaving the additive table in
+place does not preserve enforcement. A downgrade to pre-MFA authentication needs
+a separate security review and deliberate, audited factor retirement/recovery;
+it is not a supported routine rollback.
+
 ## Acceptance evidence and limits
 
 The portable suite ran locally against disposable PHP 8.4.27/MariaDB 11.8.9
