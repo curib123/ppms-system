@@ -24,7 +24,7 @@ export function mergeProjection(local, projection, sequence='0') {
 }
 
 export class SyncEngine {
-  constructor({store,request,onStatus=()=>{}}) {this.store=store;this.request=request;this.onStatus=onStatus;this.context=null;this.running=null;this.timer=null;this.stopped=true;this.online=()=>this.sync().catch(()=>{});}
+  constructor({store,request,onStatus=()=>{}}) {this.store=store;this.request=request;this.onStatus=onStatus;this.context=null;this.running=null;this.timer=null;this.stopped=true;this.shutdown=false;this.runController=null;this.requests=new Set();this.online=()=>this.sync().catch(()=>{});}
   async configure(context) {
     if(context.user?.id && context.user.id!==this.store.userId) throw message('ORIGINAL_AUTHOR_MISMATCH');
     this.context={...context,userId:context.userId || context.user?.id || this.store.userId};
@@ -40,19 +40,28 @@ export class SyncEngine {
   requireContext(){if(!this.context)throw message('SYNC_CONTEXT_REQUIRED');return this.context;}
   async call(path,body,method='POST') {
     const c=this.requireContext();
-    try{return await this.request(path,{method,body,deviceToken:c.deviceToken});}
+    if(this.shutdown || this.runController?.signal.aborted)throw message('SYNC_STOPPED');
+    const controller=new AbortController();const runSignal=this.runController?.signal;
+    const abort=()=>controller.abort();runSignal?.addEventListener('abort',abort,{once:true});this.requests.add(controller);
+    try{return await this.request(path,{method,body,deviceToken:c.deviceToken,signal:controller.signal,scope:'sync'});}
     catch(error){
       if(['USER_ACCESS_REVOKED','FORM_UNAVAILABLE','FORM_PERMISSION_DENIED','DEVICE_REVOKED','DEVICE_UNAVAILABLE',
         'DEVICE_AUTHENTICATION_REQUIRED','DEVICE_LEASE_INVALID','OFFLINE_ACCESS_DISABLED','AUTHOR_ACCESS_REVOKED'].includes(error.error || error.code)){
         await this.store.put('grants',c.ppmFormId,{revoked:true,reason:error.error || error.code,observedAt:new Date().toISOString()});
       }
       throw error;
-    }
+    }finally{runSignal?.removeEventListener('abort',abort);this.requests.delete(controller);}
   }
   notify(status,details={}){this.onStatus({status,ppmFormId:this.context?.ppmFormId,...details});}
-  start(){this.stopped=false;globalThis.addEventListener?.('online',this.online);this.schedule(1000);}
-  stop(){this.stopped=true;clearTimeout(this.timer);globalThis.removeEventListener?.('online',this.online);}
-  async stopAndWait(){this.stop();if(this.running)await this.running.catch(()=>{});}
+  start(){this.stopped=false;this.shutdown=false;globalThis.addEventListener?.('online',this.online);this.schedule(1000);}
+  stop(){this.stopped=true;this.shutdown=true;clearTimeout(this.timer);globalThis.removeEventListener?.('online',this.online);}
+  async stopAndWait({cancelAfterMs=1000}={}){
+    this.stop();const abort=()=>{this.runController?.abort();for(const controller of this.requests)controller.abort();};
+    if(!this.running){abort();return;}
+    // Give a promptly returning response time to commit its receipt before cancelling a hung request.
+    const timer=setTimeout(abort,Math.max(0,Math.min(10000,cancelAfterMs)));
+    try{await this.running.catch(()=>{});}finally{clearTimeout(timer);}
+  }
   schedule(delay=15000){clearTimeout(this.timer);if(!this.stopped)this.timer=setTimeout(()=>this.sync().catch(()=>{}),delay);}
   async bootstrap({recoverAcknowledgement=true}={}) {
     const c=this.requireContext();let pageToken;const snapshotId=uuid();
@@ -283,6 +292,7 @@ export class SyncEngine {
     await this.store.put('settings',`context:${c.ppmFormId}`,this.context);
     let firstError=null;
     for(let count=0;count<100;count++){
+      if(this.shutdown)break;
       let batch=await this.sealBatch();if(!batch)break;
       if(batch.nextAttemptAt>Date.now())break;
       batch={...batch,state:'SYNCING',attempts:batch.attempts+1};
@@ -320,6 +330,7 @@ export class SyncEngine {
         firstError ||= error;
       }
     }
+    if(this.shutdown)return;
     await this.pull();
     const outstanding=await this.store.pendingQueue({formId:c.ppmFormId});
     this.notify(outstanding.some(q=>q.status==='CONFLICT')?'CONFLICT':outstanding.some(q=>q.status==='FAILED')?'FAILED':outstanding.length?'PENDING_SYNC':'SYNCED');
@@ -353,6 +364,7 @@ export class SyncEngine {
     let activeUpdated=active,firstError=null;
     try {
       for(const context of contexts.values()){
+        if(this.shutdown)break;
         this.context=context;
         try{await this.synchronize();}catch(error){this.notify(error.status===401?'SIGN_IN_REQUIRED':'FAILED',{error:error.error || error.message});firstError ||= error;}
         if(context.ppmFormId===active.ppmFormId)activeUpdated=this.context;
@@ -362,9 +374,10 @@ export class SyncEngine {
   }
   async sync() {
     if(this.running)return this.running;
+    this.shutdown=false;this.runController=new AbortController();
     const work=()=>this.synchronizeAll();
     // Prevent duplicate batches from two tabs; server idempotence still protects a crash/retry.
-    this.running=(globalThis.navigator?.locks?navigator.locks.request(`ppms-sync:${this.store.userId}`,work):work()).finally(()=>{this.running=null;this.schedule();});
+    this.running=(globalThis.navigator?.locks?navigator.locks.request(`ppms-sync:${this.store.userId}`,{signal:this.runController.signal},work):work()).finally(()=>{this.running=null;this.runController=null;this.schedule();});
     return this.running;
   }
   async retry() {

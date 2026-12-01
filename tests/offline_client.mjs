@@ -256,6 +256,27 @@ try{
     for(const id of ['terminal-record','ready-record'])await scheduling.queueMutation(liveContext,{recordId:id,operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:id}});
     try{await liveEngine.sync();}catch(error){if(error.error!=='BATCH_PAYLOAD_MISMATCH')throw error;}
     check('A terminal batch failure still synchronizes unrelated work in the same run',liveRequests.join(',')==='terminal-record,ready-record' && (await scheduling.get('records','ready-record')).status==='SYNCED' && (await scheduling.get('records','terminal-record')).status==='FAILED');
+    const cancelContext={...sc,ppmFormId:'cancel-form'};await authorize(scheduling,cancelContext);
+    let reportStarted;const batchStarted=new Promise(resolve=>{reportStarted=resolve;});let hanging=true;const attemptedRequests=[];
+    const cancelEngine=new SyncEngine({store:scheduling,request:async(path,{body,signal,scope})=>{
+      if(path==='/sync/grants')return grantFor(cancelContext);
+      if(path==='/sync/batches'){
+        attemptedRequests.push(JSON.stringify(body));check('Synchronization requests carry an isolated cancellation scope',scope==='sync');
+        if(hanging){reportStarted();return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Object.assign(new Error('REQUEST_CANCELLED'),{error:'REQUEST_CANCELLED',status:408,ambiguous:true})),{once:true}));}
+        return{id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'cancel-receipt',recordId:m.recordId,revisionNo:1}))};
+      }throw new Error(path);
+    }});await cancelEngine.configure(cancelContext);
+    await scheduling.queueMutation(cancelContext,{recordId:'cancel-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:'preserve uncertain attempt'}});
+    const runningCancel=cancelEngine.sync().catch(()=>{});await batchStarted;await cancelEngine.stopAndWait({cancelAfterMs:20});await runningCancel;
+    check('A hung request is cancelled without losing its sealed retry identity',(await scheduling.get('records','cancel-record')).status==='PENDING_SYNC' && (await scheduling.incompleteBatches('cancel-form')).length===1);
+    hanging=false;await cancelEngine.retry();
+    check('Cancelled requests retry unchanged and require a durable receipt',attemptedRequests.length===2 && attemptedRequests[0]===attemptedRequests[1] && (await scheduling.get('records','cancel-record')).status==='SYNCED');
+    const graceContext={...sc,ppmFormId:'grace-form'};await authorize(scheduling,graceContext);
+    let graceStarted,graceResponse;const startedGrace=new Promise(resolve=>{graceStarted=resolve;});
+    const graceEngine=new SyncEngine({store:scheduling,request:async(path,{body})=>{if(path==='/sync/grants')return grantFor(graceContext);if(path==='/sync/batches'){graceStarted();return new Promise(resolve=>{graceResponse=()=>resolve({id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'grace-receipt',recordId:m.recordId,revisionNo:1}))});});}throw new Error(path);}});
+    await graceEngine.configure(graceContext);await scheduling.queueMutation(graceContext,{recordId:'grace-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:'already returning'}});
+    const graceRun=graceEngine.sync();await startedGrace;const graceStop=graceEngine.stopAndWait();setTimeout(graceResponse,20);await graceStop;await graceRun;
+    check('Shutdown grace preserves a promptly returned durable receipt',(await scheduling.get('records','grace-record')).status==='SYNCED');
     await scheduling.lock();
     const renewal=await OfflineStore.open({userId:'renewal-user',passphrase:'cursor renewal passphrase'});
     const nc={...c,userId:'renewal-user',user:{id:'renewal-user'},ppmFormId:'renewal-form'};await authorize(renewal,nc);
@@ -278,15 +299,15 @@ try{
     check('Publication feed deactivates the previous cached template',(await renewal.get('templates','template-old')).isActive===0 && (await renewal.get('templates','template-new')).isActive===1);
     templateEvents=[{eventType:'TEMPLATE_PUBLISHED',sequence:'10',payloadJson:{id:'template-older-snapshot',ppmFormId:'renewal-form',publishedAt:'2026-11-01',isActive:1}}];await ne.pull();
     check('Older publication replay cannot supersede a newer bootstrap template',(await renewal.get('templates','template-new')).isActive===1 && (await renewal.get('templates','template-older-snapshot')).isActive===0);
-    let releaseSync;ne.running=new Promise(resolve=>{releaseSync=resolve;});let stopped=false;
-    const waiting=ne.stopAndWait().then(()=>{stopped=true;});await Promise.resolve();
-    check('Vault shutdown waits for in-flight synchronization',!stopped && ne.stopped);releaseSync();await waiting;
     ne.request=async()=>{throw Object.assign(new Error('DEVICE_LEASE_INVALID'),{error:'DEVICE_LEASE_INVALID',status:403});};
     try{await ne.call('/sync/grants',{});}catch{}
     await rejects('An observed server revocation invalidates cached offline access',()=>renewal.assertFormAccess(nc.ppmFormId),'OFFLINE_ACCESS_REVOKED');
     await authorize(renewal,nc);ne.request=async()=>{throw new TypeError('Network unavailable');};
     try{await ne.call('/sync/grants',{});}catch{}
     check('A temporary network failure does not revoke a valid offline grant',(await renewal.assertFormAccess(nc.ppmFormId)).allowed);
+    let releaseSync;ne.running=new Promise(resolve=>{releaseSync=resolve;});let stopped=false;
+    const waiting=ne.stopAndWait().then(()=>{stopped=true;});await Promise.resolve();
+    check('Vault shutdown waits for in-flight synchronization',!stopped && ne.stopped);releaseSync();await waiting;
     await renewal.lock();
     const accessStore=await OfflineStore.open({userId:'access-user',passphrase:'access policy test phrase'});
     const accessContext={...c,userId:'access-user',user:{id:'access-user'},ppmFormId:'access-form'};

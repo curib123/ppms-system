@@ -78,6 +78,13 @@ remain behind its predecessor until the original predecessor has an applied
 receipt, or share the same ordered immutable batch. Explicit retry keeps the
 original attempted request and mutation identities.
 
+Locking or switching users stops additional batches immediately. The engine gives
+an already-running request a one-second grace period to return and store its
+durable receipt, then cancels an unresponsive request or pending Web Lock. A
+cancelled attempted batch remains uncertain and retries with the same identity;
+cancellation is never treated as proof that the server rejected the mutation.
+The API transport also applies its independent request timeout.
+
 If an acknowledgement proof expires while a device is disconnected, the client
 obtains a fresh paged bootstrap and acknowledges its durable boundary. It does
 not manufacture a cursor or silently skip feed events. Dirty local records survive
