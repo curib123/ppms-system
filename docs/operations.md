@@ -1,5 +1,9 @@
 # Deployment, device recovery and operational checks
 
+For Option B, follow the [implementation and upgrade guide](option-b-implementation.md).
+It covers additive migrations, optional MFA, the coherent generated shell and
+the schema-2 browser-vault rollback limitation. Existing retention rules remain.
+
 ## Runtime and web root
 
 Use a supported PHP release with `mysqli`, `mbstring` and `ctype`, and an InnoDB
@@ -114,6 +118,7 @@ directory outside `public/` on protected/encrypted storage.
 python scripts/maintenance.py backup --output /secure/ppms/ppms-2026-11-23.sql
 python scripts/maintenance.py restore --input /secure/ppms/ppms-2026-11-23.sql --target ppms_restore_drill --sha256 <reported-sha256>
 python scripts/maintenance.py cleanup
+python scripts/maintenance.py report
 ```
 
 Backup uses a single transaction, preserves triggers/routines/events, writes a
@@ -140,6 +145,18 @@ audit events. Record retention remains archive-only through authorized tombstone
 operations; no automatic destructive purge is introduced. Schedule backups and
 cleanup through your deployment's job runner after defining ownership, frequency,
 retention and monitoring. `GET /api/v1/jobs` exposes recorded operational status.
+
+`report` is read-only: it lists estimated table rows, data/index sizes and cursor
+age without recording a job or deleting anything. Compare periodic reports with
+backup duration and available capacity. Define explicit retention requirements
+before archiving revisions, trace evidence, audit events or immutable receipts.
+A generic TTL is not a safe deletion policy for replay or historical provenance.
+
+After frontend changes run `python scripts/sync_offline_shell.py`, followed by
+`python tests/design_system.py`. CI rejects a stale asset inventory/release hash.
+`tests/release_packaging.py` checks a clean committed runtime package. Configure
+the actual HTTPS server using `deploy/` examples, then run the read-only
+`deployment_check.py --base-url https://your-ppms-host/` after deployment.
 
 ## Verification
 
