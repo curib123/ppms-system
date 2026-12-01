@@ -812,6 +812,7 @@ export function openRecord(app, { form, context, template, view = null }) {
       autosave.cancel();
       renderer.root.inert = editorMeta.inert = true;
       saveButton.disabled = submitButton.disabled = true;
+      app.api.cancelPending?.({ exceptScope: "sync" });
       for (const dialog of document.querySelectorAll("dialog.dialog[open]")) dialog.close();
       for (const child of app.main.children) child.hidden = true;
       // Exit native/fallback fullscreen so expiry cannot leave the old document
@@ -823,6 +824,7 @@ export function openRecord(app, { form, context, template, view = null }) {
         button("Reconnect and renew access", async () => {
           if (!app.api.token || !navigator.onLine) { app.signInOnline(); return; }
           try {
+            await app.flushCurrent?.();
             await app.formContext(form);
             await app.editRecord(record.id, form);
           } catch (error) { showError(error); }

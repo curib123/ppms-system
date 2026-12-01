@@ -251,14 +251,18 @@ export async function showRecordList(app, form = null) {
     pager,
   );
   app.reloadRecords = load;
-  const recheckAccess = () => { if (app.mode === "mobile") void load(); };
+  const recheckAccess = () => { if (app.mode === "mobile" && document.visibilityState !== "hidden") void load(); };
   window.addEventListener("focus", recheckAccess);
+  document.addEventListener("visibilitychange", recheckAccess);
+  document.addEventListener("ppms-sync-status", recheckAccess);
   app.cleanup = () => {
     closed = true;
     request++;
     clearTimeout(accessTimer);
     searchChanged.cancel();
     window.removeEventListener("focus", recheckAccess);
+    document.removeEventListener("visibilitychange", recheckAccess);
+    document.removeEventListener("ppms-sync-status", recheckAccess);
     app.reloadRecords = null;
   };
   await load();

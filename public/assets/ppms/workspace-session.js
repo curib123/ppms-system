@@ -1,31 +1,42 @@
 import { SyncEngine } from "./offline.js";
 
+function checkSession(app, session) {
+  if (app.closingSession || app.store !== session.store || app.user?.id !== session.userId)
+    throw Object.assign(new Error("WORKSPACE_SESSION_CHANGED"), { error: "WORKSPACE_SESSION_CHANGED" });
+}
+
 // Refresh only authorization/metadata. Revocation hides access while preserving
 // the encrypted records and immutable requests needed for export/reconciliation.
 export async function refreshForms(app) {
+  const session = { userId: app.user?.id, store: app.store };
+  const store = session.store;
   const forms = (await app.api.request("/forms")).items || [];
-  if (app.store) {
-    const previous = await app.store.list("forms");
+  checkSession(app, session);
+  if (store) {
+    const previous = await store.list("forms");
+    checkSession(app, session);
     const allowed = new Set(forms.map((form) => form.id));
     for (const cached of previous) {
       if (allowed.has(cached.id)) continue;
-      await app.store.put("forms", cached.id, { ...cached, accessRevoked: true });
-      await app.store.put("grants", cached.id, { revoked: true });
+      await store.put("forms", cached.id, { ...cached, accessRevoked: true });
+      await store.put("grants", cached.id, { revoked: true });
       for (const prefix of ["context:", "form-context:"]) {
-        const context = await app.store.get("settings", prefix + cached.id);
-        if (context) await app.store.put("settings", prefix + cached.id, { ...context, accessRevoked: true });
+        const context = await store.get("settings", prefix + cached.id);
+        if (context) await store.put("settings", prefix + cached.id, { ...context, accessRevoked: true });
       }
     }
     for (const form of forms) {
       const cached = previous.find((item) => item.id === form.id);
-      await app.store.put("forms", form.id, { ...cached, ...form, accessRevoked: false });
+      await store.put("forms", form.id, { ...cached, ...form, accessRevoked: false });
       if (app.device && !membershipFor(form, app.device.id))
-        await app.store.put("grants", form.id, { revoked: true });
+        await store.put("grants", form.id, { revoked: true });
     }
   }
+  checkSession(app, session);
   app.forms = forms;
   if (app.activeForm && !forms.some((form) => form.id === app.activeForm.id)) {
     await app.engine?.stopAndWait();
+    checkSession(app, session);
     app.engine = null;
     app.context = null;
     app.activeForm = null;
@@ -40,14 +51,19 @@ function membershipFor(form, deviceId) {
 }
 
 export async function loadFormContext(app, form, { bootstrap = true } = {}) {
+  const session = { userId: app.user?.id, store: app.store };
+  const store = session.store;
+  checkSession(app, session);
   if (app.mode !== "mobile") {
     const [templates, assignments, traceInputs] = await Promise.all([
       app.api.request(`/forms/${form.id}/templates`),
       app.api.request(`/forms/${form.id}/assignments`),
       app.api.request(`/forms/${form.id}/trace-inputs`),
     ]);
+    checkSession(app, session);
     if (form.activeTemplateId && !templates.items.some((template) => template.id === form.activeTemplateId))
       templates.items.push(await app.api.request("/templates/" + form.activeTemplateId));
+    checkSession(app, session);
     return {
       form, templates: templates.items,
       areaAssignments: assignments.areas.filter((area) => Number(area.isActive) !== 0 && area.areaStatus !== "INACTIVE"),
@@ -56,8 +72,9 @@ export async function loadFormContext(app, form, { bootstrap = true } = {}) {
       plantTimezone: assignments.plantTimezone || form.plantTimezone || "Asia/Manila",
     };
   }
-  const cached = await app.store.get("settings", "form-context:" + form.id);
+  const cached = await store.get("settings", "form-context:" + form.id);
   await app.engine?.stopAndWait();
+  checkSession(app, session);
   app.engine = null;
   if (app.api.token && navigator.onLine && app.device) {
     const live = (await refreshForms(app)).find((item) => item.id === form.id);
@@ -72,12 +89,14 @@ export async function loadFormContext(app, form, { bootstrap = true } = {}) {
         body: { ppmFormId: form.id, deviceId: app.device.id, leaseVersion: Number(membership.leaseVersion) },
       });
     } catch (error) {
+      checkSession(app, session);
       if ([403, 409].includes(error.status)) {
-        await app.store.put("grants", form.id, { revoked: true });
+        await store.put("grants", form.id, { revoked: true });
         app.updateSyncStatus();
       }
       throw error;
     }
+    checkSession(app, session);
     const config = {
       user: app.user, deviceId: app.device.id, deviceToken: app.device.deviceToken,
       leaseVersion: Number(membership.leaseVersion), ppmFormId: form.id,
@@ -85,42 +104,64 @@ export async function loadFormContext(app, form, { bootstrap = true } = {}) {
       plantTimezone: form.plantTimezone || cached?.plantTimezone || "Asia/Manila",
       accessRevoked: false,
     };
-    const engine = new SyncEngine({ store: app.store, request: (path, options) => app.api.request(path, options), onStatus: () => app.updateSyncStatus() });
+    const engine = new SyncEngine({ store, request: (path, options) => app.api.request(path, options), onStatus: () => app.updateSyncStatus() });
     app.engine = engine;
     await engine.configure(config);
+    checkSession(app, session);
     if (bootstrap || !cached) await engine.bootstrap();
-    const cachedForm = (await app.store.get("forms", form.id)) || form;
+    checkSession(app, session);
+    const cachedForm = (await store.get("forms", form.id)) || form;
     const context = {
       ...cached, ...config, form: { ...form, ...cachedForm },
-      templates: (await app.store.list("templates", { formId: form.id })).filter((template) => template.ppmFormId === form.id),
-      connections: (await app.store.get("connections", form.id)) || [],
-      outputs: (await app.store.list("outputs", { formId: form.id })).filter((output) => output.targetPpmFormId === form.id),
+      templates: (await store.list("templates", { formId: form.id })).filter((template) => template.ppmFormId === form.id),
+      connections: (await store.get("connections", form.id)) || [],
+      outputs: (await store.list("outputs", { formId: form.id })).filter((output) => output.targetPpmFormId === form.id),
       areaAssignments: cachedForm.areaAssignments || form.assignments || [],
       personnel: cachedForm.personnel || [],
       plantTimezone: cachedForm.plantTimezone || config.plantTimezone,
     };
     // Bootstrap provides the authoritative timezone. The same context must drive
     // record dates and immutable batch business dates before synchronization starts.
+    checkSession(app, session);
     await engine.configure(context);
-    await app.store.put("settings", "form-context:" + form.id, context);
-    await app.store.assertFormAccess(form.id);
+    checkSession(app, session);
+    await store.put("settings", "form-context:" + form.id, context);
+    await store.assertFormAccess(form.id);
+    checkSession(app, session);
     app.context = context;
     engine.start();
     return context;
   }
   if (!cached) throw new Error("Open this form while online once to prepare it for offline entry");
-  await app.store.assertFormAccess(form.id);
-  const engine = new SyncEngine({ store: app.store, request: (path, options) => app.api.request(path, options), onStatus: () => app.updateSyncStatus() });
-  await engine.configure({ ...cached, user: app.user });
-  const templates = (await app.store.list("templates", { formId: form.id })).filter((template) => template.ppmFormId === form.id);
-  app.engine = engine;
-  app.context = {
-    ...cached,
+  await store.assertFormAccess(form.id);
+  const canonical = (await store.get("settings", "context:" + form.id)) || {};
+  const grant = (await store.get("grants", form.id)) || canonical.grant || cached.grant;
+  const current = { ...cached, ...canonical, user: app.user, grant,
+    authorProof: grant?.authorProof || canonical.authorProof || cached.authorProof };
+  // Device recovery may have rotated the credential after the presentation
+  // snapshot was cached. Validate its scope before writing any configuration.
+  const device = (await store.get("settings", "device")) || app.device;
+  if (device) {
+    current.deviceId = device.id;
+    current.deviceToken = device.deviceToken;
+  }
+  await store.assertFormAccess(form.id, { context: current });
+  checkSession(app, session);
+  const engine = new SyncEngine({ store, request: (path, options) => app.api.request(path, options), onStatus: () => app.updateSyncStatus() });
+  const templates = (await store.list("templates", { formId: form.id })).filter((template) => template.ppmFormId === form.id);
+  const context = {
+    ...current,
     templates: templates.length ? templates : cached.templates,
-    outputs: (await app.store.list("outputs", { formId: form.id })).filter((output) => output.targetPpmFormId === form.id),
-    connections: (await app.store.get("connections", form.id)) || cached.connections,
+    outputs: (await store.list("outputs", { formId: form.id })).filter((output) => output.targetPpmFormId === form.id),
+    connections: (await store.get("connections", form.id)) || cached.connections,
   };
-  return app.context;
+  checkSession(app, session);
+  await engine.configure(context);
+  checkSession(app, session);
+  app.engine = engine;
+  if (device) app.device = device;
+  app.context = context;
+  return context;
 }
 
 export async function closeWorkspaceSession(app, host) {

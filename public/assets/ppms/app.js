@@ -667,13 +667,20 @@ export class Workspace {
       return;
     }
     try {
+      const userId = this.user?.id, store = this.store;
+      const currentSession = () => !this.closingSession && this.user?.id === userId && this.store === store;
       const form = this.forms.find((f) => f.id === formId);
       if (!form) throw new Error("Form is not available");
       const context =
         this.context?.form?.id === formId
           ? this.context
           : await this.formContext(form);
-      if (this.mode === "mobile") await this.store.assertFormAccess(formId);
+      if (!currentSession()) return;
+      if (this.mode === "mobile") {
+        await store.assertFormAccess(formId);
+        context.templates = await store.list("templates", { formId });
+      }
+      if (!currentSession()) return;
       const template = context.templates?.find(
         (t) => Number(t.isActive) === 1 && t.publishedAt,
       );
@@ -688,6 +695,8 @@ export class Workspace {
   }
   async editRecord(id, form, item) {
     try {
+      const userId = this.user?.id, store = this.store;
+      const currentSession = () => !this.closingSession && this.user?.id === userId && this.store === store;
       if (!form) {
         const found = this.forms.find(
           (f) => f.id === (item?.record?.ppmFormId || item?.ppmFormId),
@@ -704,27 +713,29 @@ export class Workspace {
         this.context?.form?.id === form.id
           ? this.context
           : await this.formContext(form, { bootstrap: false });
-      if (this.mode === "mobile") await this.store.assertFormAccess(form.id);
+      if (!currentSession()) return;
+      if (this.mode === "mobile") await store.assertFormAccess(form.id);
       const view =
         this.mode === "mobile"
-          ? item || (await this.store.get("records", id))
+          ? item || (await store.get("records", id))
           : await this.api.request("/records/" + id);
       const record = view.record || view.server?.record;
       let template =
         context.templates?.find((t) => t.id === record?.templateVersionId) ||
-        (await this.store?.get("templates", record?.templateVersionId));
+        (await store?.get("templates", record?.templateVersionId));
       if (!template && this.api.token && record?.templateVersionId) {
         template = await this.api.request(
           "/templates/" + record.templateVersionId,
         );
-        if (this.store)
-          await this.store.put("templates", template.id, template);
+        if (store)
+          await store.put("templates", template.id, template);
         context.templates = [...(context.templates || []), template];
       }
       if (!template)
         throw new Error(
           "Pinned template is unavailable. Reconnect and refresh this form before editing.",
         );
+      if (!currentSession()) return;
       this.activeForm = form;
       this.context = context;
       openRecord(this, { form, context, template, view });

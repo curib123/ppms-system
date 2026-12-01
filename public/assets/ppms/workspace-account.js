@@ -41,10 +41,12 @@ export function reconnectAccount(app) {
       if (
         app.activeForm &&
         app.forms.some((f) => f.id === app.activeForm.id)
-      )
+      ) {
+        await app.flushCurrent?.();
         await app.formContext(
           app.forms.find((f) => f.id === app.activeForm.id),
         );
+      }
       if (app.engine) await app.engine.sync();
       if (renewalRecordId && app.activeForm) await app.editRecord(renewalRecordId, app.activeForm);
       else if (priorForm && !app.activeForm) await app.navigate("forms");
@@ -279,6 +281,7 @@ async function showRecoveryCodes(codes) {
 
 export async function showMfa(app) {
   const status = await app.api.request("/auth/mfa");
+  if (app.closingSession || !app.user) return;
   const password = textInput("", { type: "password", required: true, autoComplete: "current-password" });
   const otp = otpInput({ required: !!status.enabled });
   const form = el("form", {},

@@ -115,7 +115,52 @@ assert.equal(zoneApp.engine.context.plantTimezone, "Pacific/Honolulu");
 assert.equal((await zoneStore.get("settings", "context:form-a")).plantTimezone, "Pacific/Honolulu");
 await zoneApp.engine.stopAndWait();
 checks.push("bootstrap timezone reaches the editor, durable context and synchronization engine before scheduling");
+const presentation = await zoneStore.get("settings", "form-context:form-a");
+const timestamp = Math.floor(Date.now() / 1000);
+const expiredGrant = { ...presentation.grant, issuedAt: timestamp - 7200, expiresAt: timestamp - 1 };
+await zoneStore.put("settings", "form-context:form-a", { ...presentation, grant: expiredGrant, deviceToken: "stale-snapshot-credential" });
+const renewedGrant = { ...makeGrant(zoneStore.userId), leaseVersion: 2, authorProof: "renewed-author-proof" };
+await zoneStore.put("grants", "form-a", renewedGrant);
+await zoneStore.put("settings", "context:form-a", { ...presentation, grant: renewedGrant, authorProof: renewedGrant.authorProof, leaseVersion: 2, deviceToken: "canonical-credential" });
+await zoneStore.put("settings", "device", { id: "device-a", deviceToken: "current-vault-credential" });
+zoneApp.api.token = null;
+zoneApp.device = { id: "device-a", deviceToken: "old-in-memory-credential" };
+const reopenedContext = await loadFormContext(zoneApp, form);
+assert.equal(reopenedContext.grant.authorProof, "renewed-author-proof");
+assert.equal(reopenedContext.authorProof, "renewed-author-proof");
+assert.equal(reopenedContext.leaseVersion, 2);
+assert.equal(reopenedContext.deviceToken, "current-vault-credential");
+assert.equal((await zoneStore.offlineAccess("form-a")).allowed, true);
+assert.equal((await zoneStore.get("grants", "form-a")).expiresAt, renewedGrant.expiresAt);
+await zoneStore.put("settings", "device", { id: "device-other", deviceToken: "different-device-credential" });
+await assert.rejects(loadFormContext(zoneApp, form), (error) => error.code === "OFFLINE_ACCESS_SCOPE_CHANGED");
+assert.equal((await zoneStore.get("settings", "context:form-a")).deviceId, "device-a");
+assert.deepEqual(await zoneStore.get("grants", "form-a"), renewedGrant);
+checks.push("offline reopen preserves renewed grants and latest vault credentials while a changed device cannot overwrite the authorized scope");
 await zoneStore.lock();
+
+const raceStore = await OfflineStore.open({ userId: "bootstrap-lock-race", passphrase });
+let bootstrapStarted, finishBootstrap;
+const bootstrapPending = new Promise((resolve) => { bootstrapStarted = resolve; });
+const bootstrapResponse = new Promise((resolve) => { finishBootstrap = resolve; });
+const racing = { mode: "mobile", store: raceStore, user: { id: raceStore.userId }, device: { id: "device-a", deviceToken: "synthetic" }, updateSyncStatus() {}, api: { token: "synthetic", request: async (path) => {
+  if (path === "/forms") return { items: [form] };
+  if (path === "/sync/grants") return makeGrant(raceStore.userId);
+  if (path === "/sync/bootstrap") { bootstrapStarted(); return bootstrapResponse; }
+  throw new Error("Unexpected request " + path);
+} } };
+const opening = loadFormContext(racing, form);
+await bootstrapPending;
+racing.closingSession = Promise.resolve();
+finishBootstrap({ form, areaAssignments: [], personnel: [], connections: [], templates: [], records: [], sources: [], plantTimezone: "Asia/Manila", hasMore: false });
+await assert.rejects(opening, (error) => error.error === "WORKSPACE_SESSION_CHANGED");
+assert.equal(racing.context, undefined);
+assert.equal(racing.engine.stopped, true);
+assert.equal(racing.engine.timer, null);
+await racing.engine.stopAndWait();
+await raceStore.lock();
+checks.push("a bootstrap completing during workspace shutdown cannot publish a context or restart synchronization");
+
 const listStore = await OfflineStore.open({ userId: "session-local-paging", passphrase });
 await listStore.write(Array.from({ length: 70 }, (_, index) => {
   const id = "record-" + String(index).padStart(3, "0");

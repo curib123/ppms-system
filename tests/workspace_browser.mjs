@@ -38,6 +38,68 @@ export async function verifyWorkspace({ mobile, mobileContext, form, code, mobil
   await download.delete();
   checks.push("expired access hides the active document, preserves buffered edits and permits only encrypted recovery");
 
+  // A quota failure leaves the newest buffer only in the blocked editor. Renewal
+  // must refuse to replace it until that buffer can be written successfully.
+  await mobileContext.setOffline(false);
+  await mobile.getByRole("button", { name: "Reconnect and renew access", exact: true }).click();
+  await mobile.locator('.form-document [data-path="entries.0.description"]').waitFor();
+  await mobileContext.setOffline(true);
+  await mobile.evaluate(async () => {
+    const { OfflineStore } = await import("/assets/ppms/offline.js");
+    window.__ppmsOriginalSaveDraft = OfflineStore.prototype.saveDraft;
+    window.__ppmsQuotaAttempts = 0;
+    OfflineStore.prototype.saveDraft = async function (record) {
+      if (this.userId === "test-alice" && record.dataJson?.entries?.[0]?.description === "Buffered draft survives quota failure") {
+        window.__ppmsQuotaAttempts++;
+        throw Object.assign(new Error("QUOTA_TEST_FAILURE"), { name: "QuotaExceededError" });
+      }
+      return window.__ppmsOriginalSaveDraft.call(this, record);
+    };
+  });
+  try {
+    await mobile.locator('.form-document [data-path="entries.0.description"]').fill("Buffered draft survives quota failure");
+    await mobile.evaluate(async ({ formId }) => {
+      const { OfflineStore } = await import("/assets/ppms/offline.js");
+      const store = await OfflineStore.open({ userId: "test-alice", passphrase: "UI acceptance vault passphrase 2026" });
+      const grant = await store.get("grants", formId), now = Math.floor(Date.now() / 1000);
+      await store.put("grants", formId, { ...grant, issuedAt: now - 7200, expiresAt: now - 1 });
+      await store.lock();
+      document.dispatchEvent(new CustomEvent("ppms-sync-status"));
+    }, { formId: form.id });
+    await mobile.getByRole("heading", { name: "Offline access needs renewal", exact: true }).waitFor();
+    await until(async () => (await mobile.locator("#workspace").textContent()).includes("Local saving failed"), "Quota failure did not retain the blocked editor");
+    await mobileContext.setOffline(false);
+    const attempts = await mobile.evaluate(() => window.__ppmsQuotaAttempts);
+    await mobile.getByRole("button", { name: "Reconnect and renew access", exact: true }).click();
+    await until(() => mobile.evaluate((before) => window.__ppmsQuotaAttempts > before, attempts), "Renewal did not flush the buffered draft before changing context");
+    assert.equal(await mobile.locator(".form-document").count(), 0);
+    await mobile.getByRole("heading", { name: "Offline access needs renewal", exact: true }).waitFor();
+  } finally {
+    await mobile.evaluate(async () => {
+      const { OfflineStore } = await import("/assets/ppms/offline.js");
+      OfflineStore.prototype.saveDraft = window.__ppmsOriginalSaveDraft;
+      delete window.__ppmsOriginalSaveDraft;
+      delete window.__ppmsQuotaAttempts;
+    });
+  }
+  await mobile.getByRole("button", { name: "Reconnect and renew access", exact: true }).click();
+  await mobile.locator('.form-document [data-path="entries.0.description"]').waitFor();
+  assert.equal(await mobile.locator('.form-document [data-path="entries.0.description"]').inputValue(), "Buffered draft survives quota failure");
+  checks.push("quota failure keeps the blocked in-memory editor intact until renewal can persist its newest buffer");
+
+  await mobileContext.setOffline(true);
+  await mobile.locator('.main-nav [data-page="records"]').click();
+  await mobile.locator(".record-list tbody tr").filter({ hasText: mobileId }).waitFor();
+  await mobile.evaluate(async ({ formId }) => {
+    const { OfflineStore } = await import("/assets/ppms/offline.js");
+    const store = await OfflineStore.open({ userId: "test-alice", passphrase: "UI acceptance vault passphrase 2026" });
+    await store.put("grants", formId, { revoked: true });
+    await store.lock();
+    document.dispatchEvent(new CustomEvent("ppms-sync-status"));
+  }, { formId: form.id });
+  await until(async () => (await mobile.locator(".record-list tbody tr").count()) === 0, "Observed grant revocation did not clear the visible record list");
+  checks.push("record-list synchronization notifications immediately recheck and hide revoked cached access");
+
   // Lock and sign in as a different user without reloading the page. That user's
   // unassigned new device cannot inherit Alice's cached form context or credential.
   await mobile.locator(".user-button").click();
