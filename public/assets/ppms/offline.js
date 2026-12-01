@@ -1,7 +1,7 @@
 /** Durable original-author synchronization. Public exports remain compatible with existing clients. */
 import { createUuid as uuid } from './uuid.js';
-import { SyncStatus, dirty, clone, message, bytes, logicalContext, scopeKey, batchLimit, businessDate } from './offline-common.js';
-export { SyncStatus } from './offline-common.js';
+import { SyncStatus, dirty, clone, message, bytes, logicalContext, scopeKey, batchLimit, businessDate, localReconciliationCode, isUnattemptedReconciliation } from './offline-common.js';
+export { SyncStatus, isUnattemptedReconciliation } from './offline-common.js';
 export { OfflineStore } from './offline-vault.js';
 export { NEW_PASSPHRASE_MIN_LENGTH } from './offline-access.js';
 
@@ -171,8 +171,29 @@ export class SyncEngine {
       const all=(await this.store.pendingQueue({formId:c.ppmFormId})).filter(q=>scopeKey(q.context)===scopeKey(c)).sort((a,b)=>a.order-b.order);
       const byId=new Map(all.map(q=>[q.id,q]));const occupied=new Set();
       for(const mutation of [...all.map(q=>q.mutation),...batches.flatMap(b=>b.request.mutations)]){
-        if(mutation.dependsOnMutationId && !byId.has(mutation.dependsOnMutationId))byId.set(mutation.dependsOnMutationId,await this.store.get('queue',mutation.dependsOnMutationId));
+        for(const id of [mutation.dependsOnMutationId,mutation.recoveryOfMutationId])if(id && !byId.has(id))byId.set(id,await this.store.get('queue',id));
       }
+      const dependencyPuts=[],failedRecords=new Map(),knownBatches=new Map(batches.map(batch=>[batch.id,batch]));
+      for(const entry of all){
+        if(entry.batchId || entry.status!==SyncStatus.PENDING_SYNC || !entry.mutation.dependsOnMutationId)continue;
+        const prior=byId.get(entry.mutation.dependsOnMutationId);if(!prior)continue;
+        let terminal=false;
+        if(['CONFLICT','REJECTED'].includes(prior.outcome?.status) && prior.batchId){
+          if(!knownBatches.has(prior.batchId))knownBatches.set(prior.batchId,await this.store.get('batches',prior.batchId));
+          terminal=knownBatches.get(prior.batchId)?.state==='COMPLETE';
+        }else if(!prior.batchId && ['FAILED','RESOLVED'].includes(prior.status)){
+          terminal=['DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED','DEPENDENCY_RECONCILIATION_REQUIRED'].includes(localReconciliationCode(prior));
+        }
+        if(!terminal)continue;
+        const error={error:'DEPENDENCY_RECONCILIATION_REQUIRED',details:{dependsOnMutationId:prior.id,predecessorStatus:prior.outcome?.status || prior.status}};
+        Object.assign(entry,{status:SyncStatus.FAILED,error,failedLocallyAt:new Date().toISOString()});
+        dependencyPuts.push({kind:'queue',id:entry.id,value:entry});
+        const local=failedRecords.get(entry.mutation.recordId) || await this.store.get('records',entry.mutation.recordId);
+        // Keep a conflict comparison visible until it is explicitly resolved. No draft content or identity changes.
+        if(local && local.status!==SyncStatus.CONFLICT)failedRecords.set(local.id,{...local,status:SyncStatus.FAILED,error});
+      }
+      failedRecords.forEach((value,id)=>dependencyPuts.push({kind:'records',id,value}));
+      if(dependencyPuts.length)await this.store.write(dependencyPuts);
       for(const batch of batches){
         const ids=new Set(batch.mutationIds);
         const records=batch.request.mutations.map(m=>m.recordId);
@@ -194,8 +215,13 @@ export class SyncEngine {
           conflicts.get(recordId).add(entry.outcome.conflictId);
         }
       }
+      const reviewedRecovery=entry=>{
+        const prior=byId.get(entry.mutation.recoveryOfMutationId);
+        return prior?.resolved && prior.requeuedAs===entry.id && prior.mutation.recordId===entry.mutation.recordId
+          && prior.mutation.userId===entry.mutation.userId && prior.context.ppmFormId===entry.context.ppmFormId;
+      };
       const queue=all.filter(q=>q.status===SyncStatus.PENDING_SYNC && !q.batchId && !occupied.has(q.mutation.recordId)
-        && (!terminal.has(q.mutation.recordId) || (q.mutation.operationType==='CONFLICT_RESOLUTION'
+        && (!terminal.has(q.mutation.recordId) || reviewedRecovery(q) || (q.mutation.operationType==='CONFLICT_RESOLUTION'
           && conflicts.get(q.mutation.recordId)?.has(q.mutation.conflictId))));
       if(!queue.length)return null;
       const id=uuid();const selected=[];const body={id,...logicalContext(c),businessDate:businessDate(c.plantTimezone),mutations:[]};
@@ -404,7 +430,7 @@ export class SyncEngine {
       await this.store.assertFormAccess(c.ppmFormId,{context:c});
       const old=await this.store.get('queue',id);
       if(!old || old.resolved || old.mutation.userId!==this.store.userId || old.context.ppmFormId!==c.ppmFormId)throw message('MUTATION_NOT_RECONCILABLE');
-      const unattempted=!old.batchId && old.status===SyncStatus.FAILED && old.error==='DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED';
+      const unattempted=isUnattemptedReconciliation(old);
       if(!unattempted && old.outcome?.status!=='REJECTED')throw message('DURABLE_REJECTION_REQUIRED');
       const batch=old.batchId && await this.store.get('batches',old.batchId);
       if(!unattempted && (!batch || batch.state!=='COMPLETE'))throw message('BATCH_REQUIRES_ADMINISTRATIVE_RECOVERY');

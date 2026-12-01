@@ -22,7 +22,7 @@ import {
 import { fieldsOf, walkFields, clone } from "./schema.js";
 import { FormRenderer } from "./renderer.js";
 import { DocumentViewport } from "./viewport.js";
-import { SyncEngine } from "./offline.js";
+import { SyncEngine, isUnattemptedReconciliation } from "./offline.js";
 import { connectDevice, downloadRecovery, storageNotice } from "./workspace-account.js";
 
 const roles = ["ADMIN", "PERSONNEL", "FSQA", "SUPERVISOR", "PLANT_MANAGER"];
@@ -818,7 +818,7 @@ async function mobileSync(app) {
               ? el(
                   "p",
                   { class: "inline-error" },
-                  errorMessage(item.error || item.outcome),
+                  errorMessage(typeof item.error === "string" ? { error: item.error } : item.error || item.outcome),
                 )
               : null,
           ),
@@ -864,10 +864,7 @@ async function mobileSync(app) {
                 { small: true, glyph: "sync" },
               )
             : null,
-          item.outcome?.status === "REJECTED" ||
-            (!item.batchId &&
-              item.error?.error ===
-                "DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED")
+          item.outcome?.status === "REJECTED" || isUnattemptedReconciliation(item)
             ? button(
                 "Reconcile and queue",
                 () => reconcileRejected(app, item, reload),

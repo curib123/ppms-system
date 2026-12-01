@@ -78,6 +78,16 @@ remain behind its predecessor until the original predecessor has an applied
 receipt, or share the same ordered immutable batch. Explicit retry keeps the
 original attempted request and mutation identities.
 
+If a predecessor is durably rejected or conflicted, a dependent operation that
+has never entered a batch becomes `FAILED` with
+`DEPENDENCY_RECONCILIATION_REQUIRED`. Its original identity, dependency and data
+stay intact. The sync screen offers **Reconcile and queue**: the user compares
+the retained intent with the current server revision and supplies a reason.
+Only that explicit review creates a fresh mutation ID with
+`recoverySource: LOCAL_UNATTEMPTED`; it does not retarget or silently submit the
+old dependent request. Other descendants remain available for their own review.
+Attempted or uncertain batches retain their existing requests and recovery rules.
+
 Locking or switching users stops additional batches immediately. The engine gives
 an already-running request a one-second grace period to return and store its
 durable receipt, then cancels an unresponsive request or pending Web Lock. A

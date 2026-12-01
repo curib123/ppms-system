@@ -25,7 +25,7 @@ try{
     // Exercise the full durable queue with the compatibility path. The separate
     // UUID suite and unmodified application contexts also verify native support.
     Object.defineProperty(crypto,'randomUUID',{configurable:true,value:undefined});
-    const {OfflineStore,SyncEngine,mergeProjection}=await import(moduleUrl);
+    const {OfflineStore,SyncEngine,mergeProjection,isUnattemptedReconciliation}=await import(moduleUrl);
     const tests=[];const check=(name,value)=>{if(!value)throw new Error(name);tests.push(name);};
     const rejects=async(name,work,code)=>{try{await work();throw new Error(name+' did not reject');}catch(e){if(e.code!==code)throw e;tests.push(name);}};
     const uuidV4=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -269,6 +269,30 @@ try{
     const resolvedOriginal=await scheduling.get('queue',originalConflict.mutationId);
     check('Conflict resolution receives a durable receipt and preserves the original conflict evidence',(await scheduling.get('queue',resolution.mutationId)).outcome?.receiptId==='resolved-durable-receipt' && resolvedOriginal.status==='RESOLVED' && resolvedOriginal.resolved===true && resolvedOriginal.outcome.conflictId==='conflict-to-resolve');
     check('Keep-server resolution installs the reviewed server data after confirmation',(await scheduling.get('records','conflicted-record')).status==='SYNCED' && (await scheduling.get('records','conflicted-record')).dataJson.value==='current server');
+    const dependencyContext={...sc,ppmFormId:'terminal-dependencies'};await authorize(scheduling,dependencyContext);
+    const dependencyEngine=new SyncEngine({store:scheduling,request:async()=>{throw new Error('Unexpected network');}});await dependencyEngine.configure(dependencyContext);
+    const predecessor=await scheduling.queueMutation(dependencyContext,{recordId:'dependency-record',operationType:'UPDATE_DRAFT',baseRevisionNo:1,dataJson:{value:'predecessor'}});
+    const predecessorBatch=await dependencyEngine.sealBatch();
+    const dependent=await scheduling.queueMutation(dependencyContext,{recordId:'dependency-record',operationType:'UPDATE_DRAFT',dataJson:{value:'retain descendant'}});
+    const grandchild=await scheduling.queueMutation(dependencyContext,{recordId:'dependency-record',operationType:'QUEUE_SUBMIT'});
+    const retainedDependent=JSON.stringify((await scheduling.get('queue',dependent.mutationId)).mutation);
+    const retainedGrandchild=JSON.stringify((await scheduling.get('queue',grandchild.mutationId)).mutation);
+    await dependencyEngine.applyBatch(predecessorBatch,{id:predecessorBatch.id,results:[{clientMutationId:predecessor.mutationId,status:'CONFLICT',conflictId:'dependency-conflict'}]});
+    check('Terminal predecessors do not cause automatic submission of descendants',await dependencyEngine.sealBatch()===null);
+    const failedDependent=await scheduling.get('queue',dependent.mutationId),failedGrandchild=await scheduling.get('queue',grandchild.mutationId);
+    check('Unattempted terminal dependencies become reviewable failures transitively',isUnattemptedReconciliation(failedDependent) && isUnattemptedReconciliation(failedGrandchild) && failedDependent.error.error==='DEPENDENCY_RECONCILIATION_REQUIRED' && !failedDependent.batchId && !failedGrandchild.batchId);
+    check('Dependency failure preserves original identities payloads and local draft',JSON.stringify(failedDependent.mutation)===retainedDependent && JSON.stringify(failedGrandchild.mutation)===retainedGrandchild && (await scheduling.get('records','dependency-record')).dataJson.value==='retain descendant');
+    await rejects('Unattempted dependency recovery requires explicit review',()=>dependencyEngine.requeueRejected(dependent.mutationId,{baseRevisionNo:2,reason:'not reviewed'}),'EXPLICIT_RECONCILIATION_REQUIRED');
+    check('Recovery eligibility normalizes legacy string and structured errors',isUnattemptedReconciliation({...failedDependent,error:'DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED'}) && isUnattemptedReconciliation({...failedDependent,error:{error:'DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED'}}) && !isUnattemptedReconciliation({...failedDependent,batchId:'attempted-batch'}));
+    const reviewed=await dependencyEngine.requeueRejected(dependent.mutationId,{baseRevisionNo:2,dataJson:{value:'explicitly reviewed against current revision'},reason:'Compared current server state with retained descendant',reviewed:true});
+    check('Reviewed dependency recovery creates a fresh explicitly unattempted operation',reviewed.id!==dependent.mutationId && reviewed.mutation.recoveryOfMutationId===dependent.mutationId && reviewed.mutation.recoverySource==='LOCAL_UNATTEMPTED' && !reviewed.mutation.dependsOnMutationId && !reviewed.mutation.recoveryOfBatchId && reviewed.mutation.baseRevisionNo===2);
+    const reviewedBatch=await dependencyEngine.sealBatch();
+    check('Reviewed recovery proceeds while unrelated terminal evidence remains',reviewedBatch?.mutationIds.length===1 && reviewedBatch.mutationIds[0]===reviewed.id && (await scheduling.get('queue',grandchild.mutationId)).status==='FAILED' && (await scheduling.get('queue',predecessor.mutationId)).status==='CONFLICT');
+    const reviewedBody=JSON.stringify(reviewedBatch.request);
+    await rejects('An attempted envelope cannot be treated as local unattempted recovery',()=>dependencyEngine.requeueRejected(reviewed.id,{baseRevisionNo:2,reason:'Cannot reidentify attempted work',reviewed:true}),'DURABLE_REJECTION_REQUIRED');
+    check('Attempted recovery envelope remains byte-for-byte immutable',JSON.stringify((await scheduling.get('batches',reviewedBatch.id)).request)===reviewedBody);
+    await dependencyEngine.applyBatch(reviewedBatch,{id:reviewedBatch.id,results:[{clientMutationId:reviewed.id,status:'APPLIED',receiptId:'reviewed-dependency-receipt',recordId:'dependency-record',revisionNo:3}]});
+    check('Applied reviewed recovery retains predecessor and descendant evidence',(await scheduling.get('queue',dependent.mutationId)).requeuedAs===reviewed.id && (await scheduling.get('queue',dependent.mutationId)).mutation.dependsOnMutationId===predecessor.mutationId && (await scheduling.get('queue',grandchild.mutationId)).mutation.dependsOnMutationId===dependent.mutationId && (await scheduling.get('queue',reviewed.id)).outcome.receiptId==='reviewed-dependency-receipt');
     const liveContext={...sc,ppmFormId:'live-scheduling',maxBatchSize:1};await authorize(scheduling,liveContext);
     const liveRequests=[];const liveEngine=new SyncEngine({store:scheduling,request:async(path,{body})=>{
       if(path==='/sync/grants')return{...grantFor(liveContext),maxBatchSize:1};

@@ -155,6 +155,32 @@ class SyncRegressions(unittest.TestCase):
         self.assertEqual(view['revision']['dataJson']['value'], 'server-current')
         self.assertEqual(view['record']['currentRevisionNo'], 2)
 
+    def test_04b_reviewed_unattempted_dependency_uses_new_identity_and_existing_recovery_protocol(self):
+        context, fields, proof = self.context()
+        record = 'reviewed-dependency-' + secrets.token_hex(6)
+        self.assertEqual(self.batch(context, [self.mutation(record, fields, proof)])['status'], 'ACCEPTED')
+        stale = self.mutation(record, {}, proof, 'UPDATE_DRAFT', 0, 'stale predecessor')
+        self.assertEqual(self.batch(context, [stale])['results'][0]['status'], 'CONFLICT')
+        unattempted_id = secrets.token_hex(16)
+        reviewed = self.mutation(record, {}, proof, 'UPDATE_DRAFT', 1, 'reviewed descendant')
+        reviewed.update(recoveryOfMutationId=unattempted_id, recoverySource='LOCAL_UNATTEMPTED',
+                        recoveryReason='Compared the never-sent descendant with the current server version')
+        accepted = self.batch(context, [reviewed])
+        self.assertEqual(accepted['results'][0]['status'], 'APPLIED', accepted)
+        self.assertEqual(accepted['results'][0]['revisionNo'], 2)
+        self.assertEqual(sql('SELECT COUNT(*) FROM SyncMutationReceipt WHERE clientMutationId=' + quote(unattempted_id)), '0')
+        self.assertEqual(sql('SELECT status FROM SyncMutationReceipt WHERE clientMutationId=' + quote(stale['clientMutationId'])), 'CONFLICT')
+        source = sql("SELECT JSON_UNQUOTE(JSON_EXTRACT(afterJson,'$.source')) FROM AuditLog WHERE entityType='SyncMutationReceipt' AND JSON_UNQUOTE(JSON_EXTRACT(afterJson,'$.recoveryOfMutationId'))=" + quote(unattempted_id))
+        self.assertEqual(source, 'CLIENT_DECLARED_UNATTEMPTED')
+        self.assertEqual(self.batch(context, [reviewed])['results'][0]['receiptId'], accepted['results'][0]['receiptId'])
+        unchanged_dependency = dict(reviewed, clientMutationId=secrets.token_hex(16), baseRevisionNo=2,
+                                    dependsOnMutationId=stale['clientMutationId'])
+        rejected = self.batch(context, [unchanged_dependency])
+        self.assertEqual(rejected['results'][0]['error'], 'DEPENDENCY_NOT_APPLIED')
+        current = self.api('GET', '/records/' + record, user='alice')
+        self.assertEqual(current['record']['currentRevisionNo'], 2)
+        self.assertEqual(current['revision']['dataJson']['value'], 'reviewed descendant')
+
     def test_05_bootstrap_pages_have_no_early_cursor_and_replay_crossing_changes(self):
         context, fields, proof = self.context()
         originals = [self.mutation('page-' + secrets.token_hex(6), fields, proof, value='x' * 9000) for _ in range(3)]
