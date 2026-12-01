@@ -26,7 +26,10 @@ def probe(base, path, ready=False):
         if ready:
             try:
                 body = json.loads(response.read(16385))
-                passed = status == 200 and body.get('status') == 'ready' and all(body.get('checks', {}).values())
+                checks = body.get('checks')
+                expected = {'database', 'schema', 'signing', 'timezone'}
+                passed = (status == 200 and body.get('status') == 'ready' and isinstance(checks, dict)
+                    and expected.issubset(checks) and all(value is True for value in checks.values()))
             except (ValueError, AttributeError):
                 passed = False
         else:
