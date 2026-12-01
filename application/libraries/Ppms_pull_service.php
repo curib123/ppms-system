@@ -57,7 +57,12 @@ class Ppms_pull_service
                     'recordsAfter' => '', 'recordsDone' => FALSE, 'templatesAfter' => '', 'templatesDone' => FALSE,
                     'streams' => $streams, 'expiresAt' => time() + 3600);
             }
-            $records = array(); $templates = array(); $outputs = array(); $count = 0; $bytes = 0; $full = FALSE;
+            // Old, still-valid page tokens can finish on the upgraded server.
+            // Reference collections share the same bounded delivery as records;
+            // a snapshot is incomplete until every assignment/person is stored.
+            $state += array('assignmentsAfter' => '', 'assignmentsDone' => FALSE, 'personnelAfter' => '', 'personnelDone' => FALSE);
+            $records = array(); $templates = array(); $outputs = array(); $assignments = array(); $personnel = array();
+            $count = 0; $bytes = 0; $full = FALSE;
             $append = function ($item, &$destination) use (&$count, &$bytes, &$full, $limit, $budget) {
                 $size = strlen(Ppms_values::json($item));
                 if ($size > 4194304) { throw new Ppms_problem('SYNC_ITEM_TOO_LARGE', 413); }
@@ -85,6 +90,26 @@ class Ppms_pull_service
                 }
                 if (!$full) { $state['templatesDone'] = TRUE; }
             }
+            if (!$full && !$state['assignmentsDone']) {
+                $rows = $this->store->rows('SELECT a.* FROM AreaPpmAssignment a JOIN ProductionArea p ON p.id=a.areaId
+                    WHERE a.ppmFormId=? AND a.isActive=1 AND p.status=\'ACTIVE\' AND a.id>? ORDER BY a.id LIMIT ?',
+                    array($form, $state['assignmentsAfter'], $limit + 1));
+                foreach ($rows as $row) {
+                    if (!$append($row, $assignments)) { break; }
+                    $state['assignmentsAfter'] = $row['id'];
+                }
+                if (!$full) { $state['assignmentsDone'] = TRUE; }
+            }
+            if (!$full && !$state['personnelDone']) {
+                $rows = $this->store->rows('SELECT u.id,u.displayName,u.role,p.canView,p.canCreate,p.canEdit,p.canPublish FROM PersonnelPpmAssignment p
+                    JOIN User u ON u.id=p.userId WHERE p.ppmFormId=? AND p.isActive=1 AND u.accountStatus=\'ACTIVE\' AND u.id>? ORDER BY u.id LIMIT ?',
+                    array($form, $state['personnelAfter'], $limit + 1));
+                foreach ($rows as $row) {
+                    if (!$append($row, $personnel)) { break; }
+                    $state['personnelAfter'] = $row['id'];
+                }
+                if (!$full) { $state['personnelDone'] = TRUE; }
+            }
             foreach ($state['streams'] as &$stream) {
                 $outputs[$stream['id']] = array();
                 if ($full || $stream['done']) { continue; }
@@ -96,7 +121,7 @@ class Ppms_pull_service
                 if (!$full) { $stream['done'] = TRUE; }
             }
             unset($stream);
-            $complete = $state['recordsDone'] && $state['templatesDone'];
+            $complete = $state['recordsDone'] && $state['templatesDone'] && $state['assignmentsDone'] && $state['personnelDone'];
             foreach ($state['streams'] as $stream) { $complete = $complete && $stream['done']; }
             $sources = array();
             foreach ($state['streams'] as $stream) {
@@ -116,9 +141,7 @@ class Ppms_pull_service
             return $context + array('plantTimezone' => $zone, 'recordCacheFrom' => $state['cutoff'],
                 'maxBatchSize' => max(1, min(500, (int) $this->store->setting('sync.batchSize', 50))),
                 'form' => $formView,
-                'areaAssignments' => $this->store->rows('SELECT * FROM AreaPpmAssignment WHERE ppmFormId=? AND isActive=1 ORDER BY id LIMIT 200', array($form)),
-                'personnel' => $this->store->rows('SELECT u.id,u.displayName,u.role,p.canView,p.canCreate,p.canEdit,p.canPublish FROM PersonnelPpmAssignment p
-                    JOIN User u ON u.id=p.userId WHERE p.ppmFormId=? AND p.isActive=1 AND u.accountStatus=\'ACTIVE\' ORDER BY u.id LIMIT 200', array($form)),
+                'referencePaging' => TRUE, 'areaAssignments' => $assignments, 'personnel' => $personnel,
                 'templates' => $templates, 'records' => $records, 'connections' => $connections, 'sources' => $sources,
                 'hasMore' => !$complete, 'pageToken' => $nextPageToken,
                 'offlineMaxAccessHours' => (int) $this->store->setting('offline.maxAccessHours', 24));

@@ -166,7 +166,8 @@ class SyncRegressions(unittest.TestCase):
                 body['pageToken'] = page_token
             page = self.api('POST', '/sync/bootstrap', body, user='alice')
             page_count += 1
-            self.assertLessEqual(len(page['records']) + len(page['templates']) + sum(len(s['outputs']) for s in page['sources']), 1)
+            self.assertLessEqual(len(page['records']) + len(page['templates']) + len(page['areaAssignments'])
+                                 + len(page['personnel']) + sum(len(s['outputs']) for s in page['sources']), 1)
             ids.update(v['record']['id'] for v in page['records'])
             if page_count == 1:
                 crossing = self.mutation('crossing-' + secrets.token_hex(6), fields, proof)
@@ -280,6 +281,44 @@ class SyncRegressions(unittest.TestCase):
             self.assertEqual(sql('SELECT COUNT(*) FROM SyncMutationReceipt WHERE clientMutationId=' + quote(new_batch['mutations'][0]['clientMutationId'])), '0')
         finally:
             sql("UPDATE SystemSetting SET valueJson=" + quote(original_setting) + " WHERE `key`='sync.batchSize'")
+
+    def test_10_bootstrap_reference_collections_are_complete_and_bounded(self):
+        context, fields, _ = self.context()
+        prefix = 'reference-' + secrets.token_hex(5)
+        expected_users = {prefix + '-' + str(n).zfill(3) for n in range(207)}
+        sql('INSERT INTO User (id,email,username,displayName,passwordHash,role,updatedAt) VALUES ' + ','.join(
+            '(' + ','.join([quote(uid), quote(uid + '@example.test'), quote(uid), quote('Personnel ' + uid),
+                           "'!'", "'PERSONNEL'", 'UTC_TIMESTAMP(3)']) + ')' for uid in sorted(expected_users)))
+        sql('INSERT INTO PersonnelPpmAssignment (id,userId,ppmFormId,updatedAt) VALUES ' + ','.join(
+            '(' + ','.join([quote(uid), quote(uid), quote(context['ppmFormId']), 'UTC_TIMESTAMP(3)']) + ')' for uid in sorted(expected_users)))
+        expected_assignments = {prefix + '-area-' + str(n).zfill(3) for n in range(207)}
+        sql('INSERT INTO AreaPpmAssignment (id,areaId,ppmFormId,updatedAt) VALUES ' + ','.join(
+            '(' + ','.join([quote(aid), quote(self.area), quote(context['ppmFormId']), 'UTC_TIMESTAMP(3)']) + ')' for aid in sorted(expected_assignments)))
+        users, assignments, token, pages = set(), set(), None, 0
+        while True:
+            body = dict(context, limit=31, maxBytes=16384)
+            if token:
+                body['pageToken'] = token
+            page = self.api('POST', '/sync/bootstrap', body, user='alice')
+            pages += 1
+            self.assertTrue(page['referencePaging'])
+            self.assertLessEqual(len(page['records']) + len(page['templates']) + len(page['areaAssignments'])
+                                 + len(page['personnel']) + sum(len(s['outputs']) for s in page['sources']), 31)
+            for person in page['personnel']:
+                self.assertNotIn(person['id'], users)
+                users.add(person['id'])
+            for assignment in page['areaAssignments']:
+                self.assertNotIn(assignment['id'], assignments)
+                assignments.add(assignment['id'])
+            if not page['hasMore']:
+                self.assertTrue(all('cursorToken' in source for source in page['sources']))
+                break
+            self.assertTrue(all('cursorToken' not in source for source in page['sources']))
+            token = page['pageToken']
+            self.assertLess(pages, 30)
+        self.assertEqual(users, expected_users | {'test-alice', 'test-bob'})
+        self.assertEqual(assignments, expected_assignments | {fields['areaPpmAssignmentId']})
+        self.assertGreater(pages, 10)
 
 
 if __name__ == '__main__':
