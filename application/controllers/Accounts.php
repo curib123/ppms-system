@@ -22,4 +22,20 @@ class Accounts extends CI_Controller
             exit(1);
         }
     }
+
+    /** Local operator recovery; the web constructor always rejects this route. */
+    public function reset_mfa()
+    {
+        try {
+            $this->load->library('ppms_mfa_service');
+            $raw = stream_get_contents(STDIN, 4097);
+            if (strlen($raw) > 4096) { throw new Ppms_problem('ACCOUNT_INPUT_TOO_LARGE'); }
+            $input = (array) Ppms_values::object(json_decode($raw, FALSE, 8, JSON_THROW_ON_ERROR));
+            $result = $this->ppms_mfa_service->resetFromCli(Ppms_values::text($input, 'userId'), Ppms_values::text($input, 'reason', 2000));
+            echo json_encode($result, JSON_THROW_ON_ERROR).PHP_EOL;
+        } catch (Throwable $error) {
+            fwrite(STDERR, ($error instanceof Ppms_problem ? $error->getMessage() : 'MFA_RECOVERY_FAILED').PHP_EOL);
+            exit(1);
+        }
+    }
 }

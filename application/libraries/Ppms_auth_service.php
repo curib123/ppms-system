@@ -19,7 +19,8 @@ class Ppms_auth_service
         // Username identity is case-sensitive, exactly like utf8mb4_bin in User.
         $scopes = array(hash('sha256', 'ip|'.$ip) => 60,
             hash('sha256', 'account|'.$username) => 15, hash('sha256', $username.'|'.$ip) => 5);
-        $result = $this->store->transaction(function () use ($username, $password, $scopes, $ip) {
+        $code = $input['otp'] ?? NULL;
+        $result = $this->store->transaction(function () use ($username, $password, $scopes, $ip, $code) {
             // Bounded cleanup and IP-first locking prevent arbitrary unknown names
             // from creating unlimited rows after an IP has exhausted its budget.
             $this->store->execute('DELETE FROM AuthLoginDefense WHERE lastFailedAt<DATE_SUB(UTC_TIMESTAMP(3),INTERVAL 1 DAY)
@@ -39,7 +40,10 @@ class Ppms_auth_service
             // Serialize credential verification/session issuance with password
             // reset, suspension and revoke-all, which lock this same user row.
             $user = $this->store->row('SELECT * FROM User WHERE username=? FOR UPDATE', array($username));
-            if (!$user || !password_verify($password, $user['passwordHash']) || $user['accountStatus'] !== 'ACTIVE') {
+            $ci =& get_instance();
+            $ci->load->library('ppms_mfa_service');
+            if (!$user || !password_verify($password, $user['passwordHash']) || $user['accountStatus'] !== 'ACTIVE'
+                || !$ci->ppms_mfa_service->loginAllowed($user, $code)) {
                 $locked = FALSE;
                 foreach ($defenses as list($defense, $threshold)) {
                     $failures = (int) $defense['failureCount'] + 1;
