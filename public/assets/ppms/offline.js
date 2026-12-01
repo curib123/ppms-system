@@ -58,7 +58,7 @@ export class SyncEngine {
     const c=this.requireContext();let pageToken;const snapshotId=uuid();
     const assignments=new Map(),personnel=new Map();
     do {
-      const page=await this.call('/sync/bootstrap',{...logicalContext(c),...(pageToken?{pageToken}:{})});
+      const page=await this.call('/sync/bootstrap',{...logicalContext(c),referencePaging:true,...(pageToken?{pageToken}:{})});
       if(page.maxBatchSize!==undefined)this.context={...this.context,maxBatchSize:batchLimit(page.maxBatchSize)};
       if(page.plantTimezone)this.context={...this.context,plantTimezone:page.plantTimezone};
       for(const assignment of page.areaAssignments || [])assignments.set(assignment.id,assignment);

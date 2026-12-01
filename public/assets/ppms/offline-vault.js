@@ -12,6 +12,17 @@ const decode64 = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
 const complete = transaction => new Promise((resolve,reject) => { transaction.oncomplete=resolve; transaction.onabort=()=>reject(transaction.error || message('LOCAL_WRITE_ABORTED')); transaction.onerror=()=>reject(transaction.error || message('LOCAL_WRITE_FAILED')); });
 const result = request => new Promise((resolve,reject) => {request.onsuccess=()=>resolve(request.result); request.onerror=()=>reject(request.error);});
 const transaction = (db, stores, mode='readonly') => {try{return db.transaction(stores,mode,{durability:mode==='readwrite'?'strict':'default'});}catch{return db.transaction(stores,mode);}};
+const readPage = (source,range,limit=128) => new Promise((resolve,reject)=>{
+  const rows=[];let size=0;const request=source.openCursor(range);
+  request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{
+    const cursor=request.result;if(!cursor){resolve(rows);return;}
+    const row=cursor.value;rows.push(row);size+=(row.data?.length || 0)+(row.key?.length || 0);
+    // Stop after the row crossing 1 MiB, so a single large record remains readable.
+    if(rows.length>=limit || size>=1048576){resolve(rows);return;}
+    cursor.continue();
+  };
+});
 const entityId = envelope => envelope.id || envelope.record?.id;
 const checkLocalGeneration = (local,expected,editorSessionId) => {
   if(expected===undefined)return;
@@ -161,7 +172,7 @@ export class OfflineStore {
       let after='';
       while(true){
         const range=IDBKeyRange.bound([this.userId,after],[this.userId,'\uffff'],Boolean(after));
-        const rows=await result(transaction(this.db,'entries').objectStore('entries').index('userKey').getAll(range,128));
+        const rows=await readPage(transaction(this.db,'entries').objectStore('entries').index('userKey'),range);
         if(!rows.length)break;
         const indexed=await Promise.all(rows.map(async row=>{
           const kind=row.scope.slice(this.userId.length+1);const value=await decrypt(this.key,row,row.key);
@@ -185,7 +196,7 @@ export class OfflineStore {
       this.assertUnlocked();const entries=transaction(this.db,'entries').objectStore('entries');
       const range=tag?IDBKeyRange.bound([tag,after],[tag,'\uffff'],Boolean(after))
         :IDBKeyRange.bound(after || prefix,prefix+'\uffff',Boolean(after));
-      const rows=await result((tag?entries.index('lookup'):entries).getAll(range,pageSize));
+      const rows=await readPage(tag?entries.index('lookup'):entries,range,pageSize);
       if(!rows.length)return;
       // Decrypt a bounded page, not an entire user collection in a Promise.all burst.
       const values=await Promise.all(rows.map(row=>decrypt(this.key,row,row.key)));

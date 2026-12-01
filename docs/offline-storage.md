@@ -59,7 +59,7 @@ The store exposes these bounded/scoped reads:
 | Method | Behavior |
 |---|---|
 | `list(kind, {formId, recordId, status})` | Uses the corresponding compound lookup and returns matching values |
-| `scan(kind, filters)` | Async iterator yielding `{key, value}`; decrypts at most 128 entries per page |
+| `scan(kind, filters)` | Async iterator yielding `{key, value}`; pages stop at 128 entries or the first row crossing 1 MiB of ciphertext |
 | `listPage(kind, {limit, after, ...filters})` | Returns `items` and `nextCursor` in entry-key order |
 | `pendingQueue(filters)` | Reads only pending, syncing, failed and unresolved conflict entries |
 | `incompleteBatches(formId)` | Reads only pending, syncing and blocked batches |
@@ -84,8 +84,9 @@ not manufacture a cursor or silently skip feed events. Dirty local records survi
 that refresh. A newly issued proof that still fails ends the attempt instead of
 recursing indefinitely.
 
-Bootstrap accumulates paged assignment/personnel metadata and promotes it only
-when the snapshot completes. Publication events deactivate the prior cached
+New clients request `referencePaging: true` on every bootstrap page, accumulate
+assignment/personnel metadata and promote it only when the snapshot completes.
+Publication events deactivate the prior cached
 active template, while historical definitions remain available for records pinned
 to them. A replayed older publication cannot replace a newer active definition
 already obtained by bootstrap.

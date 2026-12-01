@@ -165,7 +165,7 @@ try{
     const bc={...c,user:{id:'bootstrap-user'},userId:'bootstrap-user'};await authorize(bs,bc);
     const snapshot={record:{id:'snapshot-record',ppmFormId:'form-1',currentRevisionNo:1},revision:{revisionNo:1,dataJson:{value:9}}};
     const be=new SyncEngine({store:bs,request:async(path,{body})=>{
-      if(path==='/sync/bootstrap'){pages++;check('Partial bootstrap did not acknowledge prematurely',acks===0);return {form:{id:'form-1'},areaAssignments:[{id:'area-page-'+pages}],personnel:[{id:'person-page-'+pages}],connections:[],templates:[],records:pages===1?[snapshot]:[],hasMore:pages===1,pageToken:pages===1?'page-two':null,sources:[{sourcePpmFormId:'form-1',sequence:'10',outputs:[],...(pages===2?{cursorToken:'proof-10'}:{})}]};}
+      if(path==='/sync/bootstrap'){check('Every bootstrap page requests paged reference metadata',body.referencePaging===true);pages++;check('Partial bootstrap did not acknowledge prematurely',acks===0);return {form:{id:'form-1'},areaAssignments:[{id:'area-page-'+pages}],personnel:[{id:'person-page-'+pages}],connections:[],templates:[],records:pages===1?[snapshot]:[],hasMore:pages===1,pageToken:pages===1?'page-two':null,sources:[{sourcePpmFormId:'form-1',sequence:'10',outputs:[],...(pages===2?{cursorToken:'proof-10'}:{})}]};}
       if(path==='/sync/ack'){acks++;ackSawDurable=(await bs.get('records','snapshot-record'))?.dataJson.value===9;return {lastEventSequence:body.cursorToken==='proof-10'?'10':'11'};}
       if(path==='/sync/pull')return {events:[{eventType:'RECORD_REVISION',sequence:'11',payloadJson:{...snapshot,reviewReference:{version:1,status:'APPROVED'}}}],hasMore:false,nextSequence:'11',cursorToken:'proof-11'};
       throw new Error(path);
@@ -222,6 +222,10 @@ try{
     let after=null;const pageIds=[];do{const page=await indexed.listPage('records',{formId:'private-index-form',limit:40,after});pageIds.push(...page.items.map(row=>row.id));after=page.nextCursor;}while(after);
     check('Local keyset pages cover one form without duplicates or unrelated records',pageIds.length===140 && new Set(pageIds).size===140 && pageIds.every(id=>Number(id.slice(6))<140));
     await rejects('A local page cursor cannot change collection scope',()=>indexed.listPage('records',{after:'different-user:records:x'}),'INVALID_LOCAL_CURSOR');
+    const largeRows=Array.from({length:10},(_,i)=>({kind:'records',id:'large-'+i,value:{id:'large-'+i,ppmFormId:'large-form',status:'SYNCED',dataJson:{text:'x'.repeat(300000)}}}));
+    await indexed.exclusive(()=>indexed.write(largeRows));decryptions=0;
+    const bounded=indexed.scan('records',{formId:'large-form'});await bounded.next();await bounded.return();
+    check('Large-payload scans stop a page at the ciphertext byte budget',decryptions<=4 && decryptions>0);
     Object.defineProperty(crypto.subtle,'decrypt',{configurable:true,value:decryptMethod});
     check('Compound lookup tags do not expose form or queue state',!JSON.stringify(await indexed.exportVault()).includes('private-index-form') && !JSON.stringify(await indexed.exportVault()).includes('PENDING_SYNC'));
     await indexed.lock();
