@@ -6,6 +6,7 @@ import json
 import secrets
 import struct
 import subprocess
+import sys
 import time
 import unittest
 
@@ -111,9 +112,16 @@ class SecurityRegressions(unittest.TestCase):
         for _ in range(4):
             self.api('GET', '/me', user=self.username)
         self.assertEqual(first, sql("SELECT lastSeenAt FROM AuthSession WHERE refreshTokenHash='" + token_hash + "'"))
+
         sql("UPDATE AuthSession SET revokedAt=UTC_TIMESTAMP() WHERE refreshTokenHash='" + token_hash + "'")
         self.api('GET', '/me', user=self.username, expected=401)
         self.assertEqual(first, sql("SELECT lastSeenAt FROM AuthSession WHERE refreshTokenHash='" + token_hash + "'"))
+
+    def test_06_public_root_deployment_probe(self):
+        probe = subprocess.run([sys.executable, 'scripts/deployment_check.py', '--base-url', self.base.removesuffix('/api/v1'), '--allow-http'],
+            cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertTrue(json.loads(probe.stdout)['passed'])
 
 
 if __name__ == '__main__':

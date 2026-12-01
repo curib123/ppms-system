@@ -1,0 +1,30 @@
+# Requires mod_ssl, mod_headers, mod_rewrite and the site's PHP handler.
+<VirtualHost *:80>
+    ServerName ppms.example.test
+    Redirect permanent / https://ppms.example.test/
+</VirtualHost>
+<VirtualHost *:443>
+    ServerName ppms.example.test
+    DocumentRoot /srv/ppms/current/public
+    SSLEngine on
+    SSLCertificateFile /etc/ssl/ppms/fullchain.pem
+    SSLCertificateKeyFile /etc/ssl/ppms/privkey.pem
+    LimitRequestBody 2097152
+    Header always set Strict-Transport-Security "max-age=31536000"
+    <Directory /srv/ppms/current/public>
+        Options -Indexes
+        AllowOverride None
+        Require all granted
+        DirectoryIndex index.php
+        RewriteEngine On
+        RewriteCond %{REQUEST_FILENAME} !-f
+        RewriteCond %{REQUEST_FILENAME} !-d
+        RewriteRule ^ index.php [L]
+        <FilesMatch "^\.">
+            Require all denied
+        </FilesMatch>
+        <FilesMatch "\.(js|css)$">
+            Header set Cache-Control "no-cache"
+        </FilesMatch>
+    </Directory>
+</VirtualHost>
