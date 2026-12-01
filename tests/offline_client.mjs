@@ -149,12 +149,13 @@ try{
     const bc={...c,user:{id:'bootstrap-user'},userId:'bootstrap-user'};await authorize(bs,bc);
     const snapshot={record:{id:'snapshot-record',ppmFormId:'form-1',currentRevisionNo:1},revision:{revisionNo:1,dataJson:{value:9}}};
     const be=new SyncEngine({store:bs,request:async(path,{body})=>{
-      if(path==='/sync/bootstrap'){pages++;check('Partial bootstrap did not acknowledge prematurely',acks===0);return {form:{id:'form-1'},areaAssignments:[],personnel:[],connections:[],templates:[],records:pages===1?[snapshot]:[],hasMore:pages===1,pageToken:pages===1?'page-two':null,sources:[{sourcePpmFormId:'form-1',sequence:'10',outputs:[],...(pages===2?{cursorToken:'proof-10'}:{})}]};}
+      if(path==='/sync/bootstrap'){pages++;check('Partial bootstrap did not acknowledge prematurely',acks===0);return {form:{id:'form-1'},areaAssignments:[{id:'area-page-'+pages}],personnel:[{id:'person-page-'+pages}],connections:[],templates:[],records:pages===1?[snapshot]:[],hasMore:pages===1,pageToken:pages===1?'page-two':null,sources:[{sourcePpmFormId:'form-1',sequence:'10',outputs:[],...(pages===2?{cursorToken:'proof-10'}:{})}]};}
       if(path==='/sync/ack'){acks++;ackSawDurable=(await bs.get('records','snapshot-record'))?.dataJson.value===9;return {lastEventSequence:body.cursorToken==='proof-10'?'10':'11'};}
       if(path==='/sync/pull')return {events:[{eventType:'RECORD_REVISION',sequence:'11',payloadJson:{...snapshot,reviewReference:{version:1,status:'APPROVED'}}}],hasMore:false,nextSequence:'11',cursorToken:'proof-11'};
       throw new Error(path);
     }});await be.configure(bc);await be.bootstrap();
     check('Bootstrap acknowledges only durable complete snapshot',pages===2 && acks===2 && ackSawDurable);
+    check('Bootstrap retains assignments and personnel from every metadata page',(await bs.get('forms','form-1')).areaAssignments.length===2 && (await bs.get('forms','form-1')).personnel.length===2);
     check('Pull atomically applies current review reference',(await bs.get('records','snapshot-record')).reviewReference.status==='APPROVED');
     const large='x'.repeat(250000);await bs.put('settings','large',{large});check('Encrypted values support large form payloads',(await bs.get('settings','large')).large.length===250000);
     const beforeQueue=(await bs.list('queue')).length;const write=bs.write.bind(bs);bs.write=async()=>{throw new Error('QuotaExceededError');};
@@ -192,6 +193,50 @@ try{
     const restored=await OfflineStore.restore(recoveryCopy,'restore safe passphrase');
     check('Encrypted recovery restores original durable contents',(await restored.get('settings','sample')).value==='recovery-private');
     await rejects('Recovery refuses to overwrite existing local work',()=>OfflineStore.restore(recoveryCopy,'restore safe passphrase'),'EXISTING_VAULT_MUST_NOT_BE_OVERWRITTEN');
+    const scheduling=await OfflineStore.open({userId:'schedule-user',passphrase:'queue scheduling passphrase'});
+    const sc={...c,userId:'schedule-user',user:{id:'schedule-user'},ppmFormId:'schedule-form'};await authorize(scheduling,sc);
+    const se=new SyncEngine({store:scheduling,request:async()=>{throw new Error('Unexpected network');}});await se.configure(sc);
+    const blockedMutation=await scheduling.queueMutation(sc,{recordId:'blocked-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:'original'}});
+    const blockedBatch=await se.sealBatch();
+    const descendant=await scheduling.queueMutation(sc,{recordId:'blocked-record',operationType:'UPDATE_DRAFT',dataJson:{value:'descendant'}});
+    await scheduling.put('batches',blockedBatch.id,{...blockedBatch,state:'BLOCKED',nextAttemptAt:Number.MAX_SAFE_INTEGER});
+    await scheduling.put('queue',blockedMutation.mutationId,{...await scheduling.get('queue',blockedMutation.mutationId),status:'FAILED'});
+    const independent=await scheduling.queueMutation(sc,{recordId:'independent-record',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:'independent'}});
+    const next=await se.sealBatch();
+    check('Blocked batches do not starve independent records',next.mutationIds.length===1 && next.mutationIds[0]===independent.mutationId);
+    await se.applyBatch(next,{id:next.id,results:[{clientMutationId:independent.mutationId,status:'APPLIED',receiptId:'independent-receipt',recordId:'independent-record',revisionNo:1}]});
+    check('Unresolved predecessors retain their dependent queued edits',await se.sealBatch()===null && (await scheduling.get('queue',descendant.mutationId)).batchId===null);
+    await scheduling.put('batches',blockedBatch.id,{...blockedBatch,state:'PENDING',nextAttemptAt:Date.now()+60000});
+    await scheduling.queueMutation(sc,{recordId:'backoff-independent',operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:'still ready'}});
+    check('Retry backoff applies to its records rather than the whole form',(await se.sealBatch()).request.mutations.every(m=>m.recordId==='backoff-independent'));
+    await scheduling.put('batches',blockedBatch.id,{...blockedBatch,state:'PENDING',nextAttemptAt:0});
+    check('Explicit retry retains the original immutable blocked request',JSON.stringify((await se.sealBatch()).request)===JSON.stringify(blockedBatch.request));
+    await scheduling.lock();
+    const renewal=await OfflineStore.open({userId:'renewal-user',passphrase:'cursor renewal passphrase'});
+    const nc={...c,userId:'renewal-user',user:{id:'renewal-user'},ppmFormId:'renewal-form'};await authorize(renewal,nc);
+    await renewal.put('settings','sources:renewal-form',['renewal-form']);
+    await renewal.put('cursors','renewal-form:renewal-form',{sourcePpmFormId:'renewal-form',sequence:'5',cursorToken:'expired-proof',needsAck:true});
+    await renewal.saveDraft({id:'renewal-record',ppmFormId:'renewal-form',dataJson:{value:'unsent survives'}});
+    let renewedSnapshots=0,expiredAcks=0;
+    const ne=new SyncEngine({store:renewal,request:async(path,{body})=>{
+      if(path==='/sync/ack'){if(body.cursorToken==='expired-proof'){expiredAcks++;throw Object.assign(new Error('expired'),{error:'PROOF_EXPIRED_OR_INVALID',status:403});}return{lastEventSequence:'8'};}
+      if(path==='/sync/bootstrap'){renewedSnapshots++;return{form:{id:'renewal-form'},areaAssignments:[],personnel:[],connections:[],templates:[],records:[{record:{id:'renewal-record',ppmFormId:'renewal-form',currentRevisionNo:1},revision:{revisionNo:1,dataJson:{value:'remote'}}}],hasMore:false,sources:[{sourcePpmFormId:'renewal-form',sequence:'8',cursorToken:'renewed-proof',outputs:[]}]};}
+      if(path==='/sync/pull')return{events:[],hasMore:false,nextSequence:'8',cursorToken:'renewed-proof'};
+      throw new Error(path);
+    }});await ne.configure(nc);await ne.acknowledgePending();
+    check('Expired cursor proof renews through one acknowledged fresh snapshot',expiredAcks===1 && renewedSnapshots===1 && (await renewal.get('cursors','renewal-form:renewal-form')).needsAck===false);
+    check('Cursor recovery cannot overwrite a pending local draft',(await renewal.get('records','renewal-record')).dataJson.value==='unsent survives');
+    await renewal.put('templates','template-old',{id:'template-old',ppmFormId:'renewal-form',publishedAt:'2026-11-01',isActive:1});
+    let templateEvents=[{eventType:'TEMPLATE_PUBLISHED',sequence:'9',payloadJson:{id:'template-new',ppmFormId:'renewal-form',publishedAt:'2026-11-02',isActive:1}}];
+    ne.request=async(path,{body})=>path==='/sync/ack'?{lastEventSequence:'12'}:{events:templateEvents,hasMore:false,nextSequence:'12',cursorToken:'template-proof'};
+    await ne.pull();
+    check('Publication feed deactivates the previous cached template',(await renewal.get('templates','template-old')).isActive===0 && (await renewal.get('templates','template-new')).isActive===1);
+    templateEvents=[{eventType:'TEMPLATE_PUBLISHED',sequence:'10',payloadJson:{id:'template-older-snapshot',ppmFormId:'renewal-form',publishedAt:'2026-11-01',isActive:1}}];await ne.pull();
+    check('Older publication replay cannot supersede a newer bootstrap template',(await renewal.get('templates','template-new')).isActive===1 && (await renewal.get('templates','template-older-snapshot')).isActive===0);
+    let releaseSync;ne.running=new Promise(resolve=>{releaseSync=resolve;});let stopped=false;
+    const waiting=ne.stopAndWait().then(()=>{stopped=true;});await Promise.resolve();
+    check('Vault shutdown waits for in-flight synchronization',!stopped && ne.stopped);releaseSync();await waiting;
+    await renewal.lock();
     const accessStore=await OfflineStore.open({userId:'access-user',passphrase:'access policy test phrase'});
     const accessContext={...c,userId:'access-user',user:{id:'access-user'},ppmFormId:'access-form'};
     await accessStore.saveDraft({id:'expiry-draft',ppmFormId:accessContext.ppmFormId,dataJson:{work:'must survive expiry'}});

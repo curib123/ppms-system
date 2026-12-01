@@ -288,15 +288,20 @@ export class SyncEngine {
   stop(){this.stopped=true;clearTimeout(this.timer);globalThis.removeEventListener?.('online',this.online);}
   async stopAndWait(){this.stop();if(this.running)await this.running.catch(()=>{});}
   schedule(delay=15000){clearTimeout(this.timer);if(!this.stopped)this.timer=setTimeout(()=>this.sync().catch(()=>{}),delay);}
-  async bootstrap() {
+  async bootstrap({recoverAcknowledgement=true}={}) {
     const c=this.requireContext();let pageToken;const snapshotId=uuid();
+    const assignments=new Map(),personnel=new Map();
     do {
       const page=await this.call('/sync/bootstrap',{...logicalContext(c),...(pageToken?{pageToken}:{})});
       if(page.maxBatchSize!==undefined)this.context={...this.context,maxBatchSize:batchLimit(page.maxBatchSize)};
+      if(page.plantTimezone)this.context={...this.context,plantTimezone:page.plantTimezone};
+      for(const assignment of page.areaAssignments || [])assignments.set(assignment.id,assignment);
+      for(const person of page.personnel || [])personnel.set(person.id,person);
       await this.store.exclusive(async()=>{
         const puts=[];
         const cachedForm=await this.store.get('forms',c.ppmFormId);
-        puts.push({kind:'forms',id:c.ppmFormId,value:{...cachedForm,...page.form,areaAssignments:page.areaAssignments,personnel:page.personnel,plantTimezone:page.plantTimezone}});
+        puts.push({kind:'forms',id:c.ppmFormId,value:{...cachedForm,...page.form,plantTimezone:page.plantTimezone,
+          ...(!page.hasMore?{areaAssignments:[...assignments.values()],personnel:[...personnel.values()]}:{})}});
         puts.push({kind:'connections',id:c.ppmFormId,value:page.connections});
         for(const template of page.templates)puts.push({kind:'templates',id:template.id,value:template});
         const own=page.sources.find(source=>source.sourcePpmFormId===c.ppmFormId);
@@ -322,22 +327,30 @@ export class SyncEngine {
       if(!page.hasMore)break;
       if(!pageToken)throw message('INVALID_BOOTSTRAP_PAGE');
     } while(true);
-    await this.acknowledgePending();
-    await this.pull();
+    await this.acknowledgePending({recover:recoverAcknowledgement});
+    await this.pull({recoverAcknowledgement});
     this.notify('READY');
   }
-  async acknowledgePending() {
+  async acknowledgePending({recover=true}={}) {
     const c=this.requireContext();
     const sources=await this.store.get('settings',`sources:${c.ppmFormId}`) || [];
     for(const source of sources){
       const id=`${c.ppmFormId}:${source}`;const cursor=await this.store.get('cursors',id);if(!cursor?.needsAck)continue;
-      const acknowledged=await this.call('/sync/ack',{...logicalContext(c),cursorToken:cursor.cursorToken});
+      let acknowledged;
+      try{acknowledged=await this.call('/sync/ack',{...logicalContext(c),cursorToken:cursor.cursorToken});}
+      catch(error){
+        if(!recover || (error.error || error.code)!=='PROOF_EXPIRED_OR_INVALID')throw error;
+        // Never invent an acknowledgement or skip events. Obtain a fresh bounded snapshot
+        // and proof; bootstrap preserves every dirty record while replacing clean cache data.
+        await this.store.put('settings',`needsBootstrap:${c.ppmFormId}`,true);
+        await this.bootstrap({recoverAcknowledgement:false});return;
+      }
       if(BigInt(acknowledged.lastEventSequence)<BigInt(cursor.sequence))throw message('CURSOR_ACKNOWLEDGEMENT_INCOMPLETE');
       await this.store.put('cursors',id,{...cursor,needsAck:false});
     }
   }
-  async pull() {
-    const c=this.requireContext();await this.acknowledgePending();
+  async pull({recoverAcknowledgement=true}={}) {
+    const c=this.requireContext();await this.acknowledgePending({recover:recoverAcknowledgement});
     const sources=await this.store.get('settings',`sources:${c.ppmFormId}`) || [];
     for(const source of sources){
       let more=true;
@@ -345,42 +358,68 @@ export class SyncEngine {
         const cursorId=`${c.ppmFormId}:${source}`;const cursor=await this.store.get('cursors',cursorId);
         const page=await this.call('/sync/pull',{...logicalContext(c),sourcePpmFormId:source,afterSequence:cursor?.sequence || '0',limit:100});
         await this.store.exclusive(async()=>{
-          const puts=[];const staged=new Map();
+          const puts=[];const staged=new Map();const templates=new Map();
           for(const event of page.events){
             const projection=event.payloadJson;
             if(projection?.record?.id){
               const id=projection.record.id;const old=staged.get(id) || await this.store.get('records',id);
               staged.set(id,mergeProjection(old,projection,event.sequence));
-            } else if(event.eventType==='TEMPLATE_PUBLISHED' && projection?.id)puts.push({kind:'templates',id:projection.id,value:projection});
+            } else if(event.eventType==='TEMPLATE_PUBLISHED' && projection?.id){
+              if(!templates.size)for(const template of await this.store.list('templates'))if(template.ppmFormId===c.ppmFormId)templates.set(template.id,template);
+              let active=true;
+              for(const [id,template] of templates){
+                if(id===projection.id || !Number(template.isActive))continue;
+                const newer=String(template.publishedAt || '').localeCompare(String(projection.publishedAt || ''))>0
+                  || (template.publishedAt===projection.publishedAt && BigInt(template.lastPublicationSequence || '0')>BigInt(event.sequence));
+                if(newer)active=false;else templates.set(id,{...template,isActive:0});
+              }
+              templates.set(projection.id,{...projection,isActive:active?1:0,lastPublicationSequence:event.sequence});
+            }
             else if(['TRACE_OUTPUT_PUBLISHED','TRACE_OUTPUT_RETIRED'].includes(event.eventType) && projection?.id){
               const id=`${c.ppmFormId}:${projection.id}`;const old=await this.store.get('outputs',id);
               puts.push({kind:'outputs',id,value:{...old,...projection,sourcePpmFormId:source,targetPpmFormId:c.ppmFormId,lastEventSequence:event.sequence}});
             }
           }
           staged.forEach((value,id)=>puts.push({kind:'records',id,value}));
+          templates.forEach((value,id)=>puts.push({kind:'templates',id,value}));
           puts.push({kind:'cursors',id:cursorId,value:{sourcePpmFormId:source,sequence:page.nextSequence,cursorToken:page.cursorToken,needsAck:true}});
           await this.store.write(puts);
         });
-        await this.acknowledgePending();more=page.hasMore;
+        await this.acknowledgePending({recover:recoverAcknowledgement});more=page.hasMore;
       }
     }
   }
   async sealBatch() {
     const c=this.requireContext();
     return this.store.exclusive(async()=>{
-      const existing=(await this.store.list('batches')).filter(b=>b.state!=='COMPLETE' && scopeKey(b.request)===scopeKey(c)).sort((a,b)=>a.createdAt.localeCompare(b.createdAt))[0];
-      if(existing)return existing;
-      const queue=(await this.store.list('queue')).filter(q=>q.status===SyncStatus.PENDING_SYNC && !q.batchId && scopeKey(q.context)===scopeKey(c)).sort((a,b)=>a.order-b.order);
+      const batches=(await this.store.list('batches')).filter(b=>b.state!=='COMPLETE' && scopeKey(b.request)===scopeKey(c)).sort((a,b)=>a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id));
+      const all=(await this.store.list('queue')).filter(q=>scopeKey(q.context)===scopeKey(c)).sort((a,b)=>a.order-b.order);
+      const byId=new Map(all.map(q=>[q.id,q]));const occupied=new Set();
+      for(const batch of batches){
+        const ids=new Set(batch.mutationIds);
+        const records=batch.request.mutations.map(m=>m.recordId);
+        const ready=batch.state!=='BLOCKED' && (batch.nextAttemptAt || 0)<=Date.now()
+          && records.every(id=>!occupied.has(id))
+          && batch.request.mutations.every(m=>!m.dependsOnMutationId || ids.has(m.dependsOnMutationId)
+            || byId.get(m.dependsOnMutationId)?.outcome?.status==='APPLIED');
+        if(ready)return batch;
+        records.forEach(id=>occupied.add(id));
+      }
+      for(const entry of all)if(!entry.resolved && ['FAILED','CONFLICT'].includes(entry.status))occupied.add(entry.mutation.recordId);
+      const queue=all.filter(q=>q.status===SyncStatus.PENDING_SYNC && !q.batchId && !occupied.has(q.mutation.recordId));
       if(!queue.length)return null;
       const id=uuid();const selected=[];const body={id,...logicalContext(c),businessDate:businessDate(c.plantTimezone),mutations:[]};
       for(const entry of queue){
         if(selected.length>=batchLimit(c.maxBatchSize))break;
+        const predecessor=entry.mutation.dependsOnMutationId;
+        if(predecessor && byId.get(predecessor)?.outcome?.status!=='APPLIED' && !selected.some(q=>q.id===predecessor))continue;
         const mutation=clone(entry.mutation);
         if(c.authorProof && mutation.userId===c.userId)mutation.authorProof=c.authorProof;
         const candidate={...body,mutations:[...body.mutations,mutation]};
         if(bytes(candidate)>1900000){if(!selected.length)throw message('OFFLINE_MUTATION_TOO_LARGE');break;}
         body.mutations.push(mutation);selected.push(entry);
       }
+      if(!selected.length)return null;
       const batch={id,request:body,mutationIds:selected.map(q=>q.id),state:'PENDING',createdAt:new Date().toISOString(),attempts:0,nextAttemptAt:0};
       const puts=[{kind:'batches',id,value:batch}];
       for(const entry of selected)puts.push({kind:'queue',id:entry.id,value:{...entry,batchId:id}});
@@ -471,6 +510,7 @@ export class SyncEngine {
     if(grant.userId!==this.store.userId)throw message('ORIGINAL_AUTHOR_MISMATCH');
     this.context={...this.context,grant,authorProof:grant.authorProof,maxBatchSize:batchLimit(grant.maxBatchSize ?? this.context.maxBatchSize)};await this.store.put('grants',c.ppmFormId,grant);
     await this.store.put('settings',`context:${c.ppmFormId}`,this.context);
+    let firstError=null;
     for(let count=0;count<100;count++){
       let batch=await this.sealBatch();if(!batch)break;
       if(batch.nextAttemptAt>Date.now())break;
@@ -504,12 +544,15 @@ export class SyncEngine {
           for(const id of batch.mutationIds){const q=await this.store.get('queue',id);const status=permanent?SyncStatus.FAILED:SyncStatus.PENDING_SYNC;puts.push({kind:'queue',id,value:{...q,status,error:error.error || error.message}});const r=await this.store.get('records',q.mutation.recordId);if(r)puts.push({kind:'records',id:r.id,value:{...r,status,error:error.error || error.message}});}
           await this.store.write(puts);
         });
-        this.notify(permanent?'FAILED':'PENDING_SYNC',{error:error.error || error.message});throw error;
+        this.notify(permanent?'FAILED':'PENDING_SYNC',{error:error.error || error.message});
+        if(!permanent || error.status===401)throw error;
+        firstError ||= error;
       }
     }
     await this.pull();
     const outstanding=(await this.store.list('queue')).filter(q=>q.context.ppmFormId===c.ppmFormId && !q.resolved && !['SYNCED','RESOLVED'].includes(q.status));
     this.notify(outstanding.some(q=>q.status==='CONFLICT')?'CONFLICT':outstanding.some(q=>q.status==='FAILED')?'FAILED':outstanding.length?'PENDING_SYNC':'SYNCED');
+    if(firstError)throw firstError;
   }
   async repartitionUnaccepted(batch,maxBatchSize) {
     const context={...this.requireContext(),maxBatchSize:batchLimit(maxBatchSize)};
