@@ -343,4 +343,3 @@ export class OfflineStore {
   }
   async lock() {await this.serial;this.key=null;this.indexKey=null;this.db.close();}
 }
-

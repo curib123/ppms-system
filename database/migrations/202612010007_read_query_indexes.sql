@@ -31,4 +31,3 @@ SET @ppms_read_upgrade = (SELECT IF(COUNT(*)=0,
 PREPARE ppms_read_statement FROM @ppms_read_upgrade;
 EXECUTE ppms_read_statement;
 DEALLOCATE PREPARE ppms_read_statement;
-
