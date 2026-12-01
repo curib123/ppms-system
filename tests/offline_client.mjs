@@ -247,6 +247,28 @@ try{
     check('Retry backoff applies to its records rather than the whole form',(await se.sealBatch()).request.mutations.every(m=>m.recordId==='backoff-independent'));
     await scheduling.put('batches',blockedBatch.id,{...blockedBatch,state:'PENDING',nextAttemptAt:0});
     check('Explicit retry retains the original immutable blocked request',JSON.stringify((await se.sealBatch()).request)===JSON.stringify(blockedBatch.request));
+    const conflictContext={...sc,ppmFormId:'resolution-form'};await authorize(scheduling,conflictContext);
+    const conflictEngine=new SyncEngine({store:scheduling,request:async(path,{body})=>{
+      if(path==='/sync/grants')return grantFor(conflictContext);
+      if(path==='/sync/batches')return{id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'resolved-durable-receipt',recordId:m.recordId,revisionNo:2}))};
+      throw new Error(path);
+    }});await conflictEngine.configure(conflictContext);
+    const originalConflict=await scheduling.queueMutation(conflictContext,{recordId:'conflicted-record',operationType:'UPDATE_DRAFT',baseRevisionNo:1,dataJson:{value:'retained local'}});
+    const conflictBatch=await conflictEngine.sealBatch();
+    await conflictEngine.applyBatch(conflictBatch,{id:conflictBatch.id,results:[{clientMutationId:originalConflict.mutationId,status:'CONFLICT',conflictId:'conflict-to-resolve'}]});
+    await scheduling.put('records','conflicted-record',mergeProjection(await scheduling.get('records','conflicted-record'),{record:{id:'conflicted-record',ppmFormId:'resolution-form',currentRevisionNo:2},revision:{revisionNo:2,dataJson:{value:'current server'}}},'2'));
+    const resolution=await scheduling.queueMutation(conflictContext,{recordId:'conflicted-record',operationType:'CONFLICT_RESOLUTION',conflictId:'conflict-to-resolve',resolutionType:'KEEP_SERVER',baseRevisionNo:2,reason:'Compared the two versions'});
+    // Simulate an imported uncertain same-record envelope: resolution cannot jump over an unknown server outcome.
+    const uncertain={id:'uncertain-resolution-barrier',state:'BLOCKED',createdAt:new Date().toISOString(),nextAttemptAt:Number.MAX_SAFE_INTEGER,mutationIds:['uncertain-mutation'],request:{id:'uncertain-resolution-barrier',ppmFormId:conflictContext.ppmFormId,deviceId:conflictContext.deviceId,leaseVersion:conflictContext.leaseVersion,mutations:[{clientMutationId:'uncertain-mutation',recordId:'conflicted-record'}]}};
+    await scheduling.put('batches',uncertain.id,uncertain);
+    check('Explicit resolution cannot bypass an uncertain same-record batch',await conflictEngine.sealBatch()===null);
+    await scheduling.put('batches',uncertain.id,{...uncertain,state:'COMPLETE',completedAt:new Date().toISOString()});
+    const resolutionBatch=await conflictEngine.sealBatch();
+    check('A matching explicit conflict resolution can clear its terminal conflict',resolutionBatch?.mutationIds.length===1 && resolutionBatch.mutationIds[0]===resolution.mutationId);
+    await conflictEngine.sync();
+    const resolvedOriginal=await scheduling.get('queue',originalConflict.mutationId);
+    check('Conflict resolution receives a durable receipt and preserves the original conflict evidence',(await scheduling.get('queue',resolution.mutationId)).outcome?.receiptId==='resolved-durable-receipt' && resolvedOriginal.status==='RESOLVED' && resolvedOriginal.resolved===true && resolvedOriginal.outcome.conflictId==='conflict-to-resolve');
+    check('Keep-server resolution installs the reviewed server data after confirmation',(await scheduling.get('records','conflicted-record')).status==='SYNCED' && (await scheduling.get('records','conflicted-record')).dataJson.value==='current server');
     const liveContext={...sc,ppmFormId:'live-scheduling',maxBatchSize:1};await authorize(scheduling,liveContext);
     const liveRequests=[];const liveEngine=new SyncEngine({store:scheduling,request:async(path,{body})=>{
       if(path==='/sync/grants')return{...grantFor(liveContext),maxBatchSize:1};

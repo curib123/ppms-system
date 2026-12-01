@@ -183,8 +183,20 @@ export class SyncEngine {
         if(ready)return batch;
         records.forEach(id=>occupied.add(id));
       }
-      for(const entry of all)if(!entry.resolved && ['FAILED','CONFLICT'].includes(entry.status))occupied.add(entry.mutation.recordId);
-      const queue=all.filter(q=>q.status===SyncStatus.PENDING_SYNC && !q.batchId && !occupied.has(q.mutation.recordId));
+      // A retained terminal conflict must allow the explicit action that resolves it.
+      // Keep uncertain batch reservations separate: a resolution cannot jump over them.
+      const terminal=new Set(),conflicts=new Map();
+      for(const entry of all){
+        if(!['FAILED','CONFLICT'].includes(entry.status))continue;
+        const recordId=entry.mutation.recordId;terminal.add(recordId);
+        if(entry.status===SyncStatus.CONFLICT && entry.outcome?.conflictId){
+          if(!conflicts.has(recordId))conflicts.set(recordId,new Set());
+          conflicts.get(recordId).add(entry.outcome.conflictId);
+        }
+      }
+      const queue=all.filter(q=>q.status===SyncStatus.PENDING_SYNC && !q.batchId && !occupied.has(q.mutation.recordId)
+        && (!terminal.has(q.mutation.recordId) || (q.mutation.operationType==='CONFLICT_RESOLUTION'
+          && conflicts.get(q.mutation.recordId)?.has(q.mutation.conflictId))));
       if(!queue.length)return null;
       const id=uuid();const selected=[];const body={id,...logicalContext(c),businessDate:businessDate(c.plantTimezone),mutations:[]};
       for(const entry of queue){
