@@ -32,6 +32,22 @@ try{
     check('UUID compatibility is exercised with native randomUUID unavailable',typeof crypto.randomUUID==='undefined' && typeof crypto.getRandomValues==='function');
     const grantFor=context=>({kind:'author',userId:context.userId,ppmFormId:context.ppmFormId,deviceId:context.deviceId,leaseVersion:context.leaseVersion,issuedAt:Math.floor(Date.now()/1000),expiresAt:Math.floor(Date.now()/1000)+3600,authorProof:'fixture-signed-grant'});
     const authorize=async(store,context)=>{context.grant=grantFor(context);await store.put('grants',context.ppmFormId,context.grant);};
+    // A real version-1 vault with an eight-character passphrase must upgrade without losing work.
+    const legacyUser='legacy-vault',legacySecret='oldeight',legacyEncoder=new TextEncoder(),legacySalt=crypto.getRandomValues(new Uint8Array(16));
+    const legacyMaterial=await crypto.subtle.importKey('raw',legacyEncoder.encode(legacySecret),'PBKDF2',false,['deriveKey']);
+    const legacyKey=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:legacySalt,iterations:600000},legacyMaterial,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    const base64=value=>btoa(String.fromCharCode(...new Uint8Array(value)));
+    const legacyEncrypt=async(value,aad)=>{const iv=crypto.getRandomValues(new Uint8Array(12));return{iv:base64(iv),data:base64(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:legacyEncoder.encode(aad)},legacyKey,legacyEncoder.encode(JSON.stringify(value))))};};
+    const legacyRecordKey=legacyUser+':records:legacy-record';
+    const legacyMeta={userId:legacyUser,salt:base64(legacySalt),iterations:600000,check:await legacyEncrypt({value:'PPMS_VAULT_V1'},'vault:'+legacyUser),version:0};
+    const legacyRecord={key:legacyRecordKey,userId:legacyUser,scope:legacyUser+':records',...await legacyEncrypt({id:'legacy-record',ppmFormId:'private-legacy-form',status:'SAVED_LOCALLY',dataJson:{value:'legacy private work'}},legacyRecordKey)};
+    const legacyDb=await new Promise((resolve,reject)=>{const request=indexedDB.open('ppms-offline-v1',1);request.onupgradeneeded=()=>{const db=request.result;db.createObjectStore('vaults',{keyPath:'userId'});const entries=db.createObjectStore('entries',{keyPath:'key'});entries.createIndex('scope','scope');entries.createIndex('userId','userId');};request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+    await new Promise((resolve,reject)=>{const tx=legacyDb.transaction(['vaults','entries'],'readwrite');tx.objectStore('vaults').add(legacyMeta);tx.objectStore('entries').add(legacyRecord);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});legacyDb.close();
+    const legacy=await OfflineStore.open({userId:legacyUser,passphrase:legacySecret});
+    check('Existing shorter passphrases still unlock a version-1 vault',(await legacy.get('records','legacy-record')).dataJson.value==='legacy private work');
+    check('Legacy encrypted rows are indexed without changing their contents',(await legacy.listRecords('private-legacy-form')).length===1 && (await legacy.exportVault()).vault.indexVersion===1);
+    check('Lookup indexes do not expose form identity or content',!JSON.stringify(await legacy.exportVault()).includes('private-legacy-form') && !JSON.stringify(await legacy.exportVault()).includes('legacy private work'));
+    await legacy.lock();
     const c={user:{id:'test-offline-user'},userId:'test-offline-user',deviceId:'device-1',leaseVersion:1,ppmFormId:'form-1',deviceToken:'device-secret',authorProof:'author-proof',plantTimezone:'Asia/Manila',editorSessionId:'editor-main'};
     let store=await OfflineStore.open({userId:c.user.id,passphrase:'offline test passphrase'});
     await authorize(store,c);
@@ -184,15 +200,31 @@ try{
     const raced=await Promise.allSettled([multi.write([{kind:'settings',id:'race-a',value:1}]),second.write([{kind:'settings',id:'race-b',value:2}])]);
     check('Local compare-and-swap prevents silent cross-tab overwrite',raced.filter(r=>r.status==='fulfilled').length===1 && raced.some(r=>r.status==='rejected'&&r.reason.code==='LOCAL_CONCURRENT_CHANGE'));
     await second.lock();
-    const recovery=await OfflineStore.open({userId:'restore-target',passphrase:'restore safe passphrase'});await recovery.put('settings','sample',{value:'recovery-private'});const recoveryCopy=await recovery.exportVault();await recovery.lock();
+    const recovery=await OfflineStore.open({userId:'restore-target',passphrase:'restore safe passphrase'});await recovery.put('settings','sample',{value:'recovery-private'});await recovery.put('records','recovery-record',{id:'recovery-record',ppmFormId:'recovery-form',status:'SAVED_LOCALLY',dataJson:{value:'recoverable'}});const recoveryCopy=await recovery.exportVault();await recovery.lock();
     // Remove only this synthetic test vault to simulate a fresh replacement browser.
     const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('ppms-offline-v1');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
     await new Promise((resolve,reject)=>{const tx=db.transaction(['vaults','entries'],'readwrite');tx.objectStore('vaults').delete('restore-target');for(const entry of recoveryCopy.entries)tx.objectStore('entries').delete(entry.key);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});db.close();
-    const tampered=structuredClone(recoveryCopy);tampered.entries[0].data='A'+tampered.entries[0].data.slice(1);
+    const tampered=structuredClone(recoveryCopy);tampered.entries[0].data=(tampered.entries[0].data[0]==='A'?'B':'A')+tampered.entries[0].data.slice(1);
     await rejects('Recovery rejects modified ciphertext',()=>OfflineStore.restore(tampered,'restore safe passphrase'),'OFFLINE_BACKUP_INTEGRITY_FAILED');
+    for(const entry of recoveryCopy.entries)entry.lookup=[['untrusted-lookup',entry.key]];
     const restored=await OfflineStore.restore(recoveryCopy,'restore safe passphrase');
+    check('Recovery reconstructs lookups from authenticated data instead of backup metadata',(await restored.listRecords('recovery-form')).length===1);
     check('Encrypted recovery restores original durable contents',(await restored.get('settings','sample')).value==='recovery-private');
     await rejects('Recovery refuses to overwrite existing local work',()=>OfflineStore.restore(recoveryCopy,'restore safe passphrase'),'EXISTING_VAULT_MUST_NOT_BE_OVERWRITTEN');
+    const indexed=await OfflineStore.open({userId:'index-user',passphrase:'encrypted lookup test phrase'});
+    const indexedPuts=[];
+    for(let i=0;i<300;i++){const id='entry-'+String(i).padStart(3,'0');indexedPuts.push({kind:'records',id,value:{id,ppmFormId:i<140?'private-index-form':'other-index-form',status:'SYNCED',dataJson:{privateValue:i}}});indexedPuts.push({kind:'queue',id,value:{id,context:{ppmFormId:'private-index-form'},mutation:{recordId:id},status:i===299?'PENDING_SYNC':'SYNCED',order:i}});}
+    await indexed.exclusive(()=>indexed.write(indexedPuts));
+    const decryptMethod=crypto.subtle.decrypt;let decryptions=0;
+    Object.defineProperty(crypto.subtle,'decrypt',{configurable:true,value:function(...args){decryptions++;return decryptMethod.apply(this,args);}});
+    const pendingIndexed=await indexed.pendingQueue({formId:'private-index-form'});
+    check('Queue lookup skips completed history before decrypting',pendingIndexed.length===1 && decryptions===1);
+    let after=null;const pageIds=[];do{const page=await indexed.listPage('records',{formId:'private-index-form',limit:40,after});pageIds.push(...page.items.map(row=>row.id));after=page.nextCursor;}while(after);
+    check('Local keyset pages cover one form without duplicates or unrelated records',pageIds.length===140 && new Set(pageIds).size===140 && pageIds.every(id=>Number(id.slice(6))<140));
+    await rejects('A local page cursor cannot change collection scope',()=>indexed.listPage('records',{after:'different-user:records:x'}),'INVALID_LOCAL_CURSOR');
+    Object.defineProperty(crypto.subtle,'decrypt',{configurable:true,value:decryptMethod});
+    check('Compound lookup tags do not expose form or queue state',!JSON.stringify(await indexed.exportVault()).includes('private-index-form') && !JSON.stringify(await indexed.exportVault()).includes('PENDING_SYNC'));
+    await indexed.lock();
     const scheduling=await OfflineStore.open({userId:'schedule-user',passphrase:'queue scheduling passphrase'});
     const sc={...c,userId:'schedule-user',user:{id:'schedule-user'},ppmFormId:'schedule-form'};await authorize(scheduling,sc);
     const se=new SyncEngine({store:scheduling,request:async()=>{throw new Error('Unexpected network');}});await se.configure(sc);
@@ -211,6 +243,15 @@ try{
     check('Retry backoff applies to its records rather than the whole form',(await se.sealBatch()).request.mutations.every(m=>m.recordId==='backoff-independent'));
     await scheduling.put('batches',blockedBatch.id,{...blockedBatch,state:'PENDING',nextAttemptAt:0});
     check('Explicit retry retains the original immutable blocked request',JSON.stringify((await se.sealBatch()).request)===JSON.stringify(blockedBatch.request));
+    const liveContext={...sc,ppmFormId:'live-scheduling',maxBatchSize:1};await authorize(scheduling,liveContext);
+    const liveRequests=[];const liveEngine=new SyncEngine({store:scheduling,request:async(path,{body})=>{
+      if(path==='/sync/grants')return{...grantFor(liveContext),maxBatchSize:1};
+      if(path==='/sync/batches'){liveRequests.push(body.mutations[0].recordId);if(body.mutations[0].recordId==='terminal-record')throw Object.assign(new Error('BATCH_PAYLOAD_MISMATCH'),{error:'BATCH_PAYLOAD_MISMATCH',status:409});return{id:body.id,results:body.mutations.map(m=>({clientMutationId:m.clientMutationId,status:'APPLIED',receiptId:'independent-live-receipt',recordId:m.recordId,revisionNo:1}))};}
+      if(path.startsWith('/sync/batches/'))return{};throw new Error(path);
+    }});await liveEngine.configure(liveContext);
+    for(const id of ['terminal-record','ready-record'])await scheduling.queueMutation(liveContext,{recordId:id,operationType:'CREATE_DRAFT',baseRevisionNo:0,dataJson:{value:id}});
+    try{await liveEngine.sync();}catch(error){if(error.error!=='BATCH_PAYLOAD_MISMATCH')throw error;}
+    check('A terminal batch failure still synchronizes unrelated work in the same run',liveRequests.join(',')==='terminal-record,ready-record' && (await scheduling.get('records','ready-record')).status==='SYNCED' && (await scheduling.get('records','terminal-record')).status==='FAILED');
     await scheduling.lock();
     const renewal=await OfflineStore.open({userId:'renewal-user',passphrase:'cursor renewal passphrase'});
     const nc={...c,userId:'renewal-user',user:{id:'renewal-user'},ppmFormId:'renewal-form'};await authorize(renewal,nc);
@@ -236,6 +277,12 @@ try{
     let releaseSync;ne.running=new Promise(resolve=>{releaseSync=resolve;});let stopped=false;
     const waiting=ne.stopAndWait().then(()=>{stopped=true;});await Promise.resolve();
     check('Vault shutdown waits for in-flight synchronization',!stopped && ne.stopped);releaseSync();await waiting;
+    ne.request=async()=>{throw Object.assign(new Error('DEVICE_LEASE_INVALID'),{error:'DEVICE_LEASE_INVALID',status:403});};
+    try{await ne.call('/sync/grants',{});}catch{}
+    await rejects('An observed server revocation invalidates cached offline access',()=>renewal.assertFormAccess(nc.ppmFormId),'OFFLINE_ACCESS_REVOKED');
+    await authorize(renewal,nc);ne.request=async()=>{throw new TypeError('Network unavailable');};
+    try{await ne.call('/sync/grants',{});}catch{}
+    check('A temporary network failure does not revoke a valid offline grant',(await renewal.assertFormAccess(nc.ppmFormId)).allowed);
     await renewal.lock();
     const accessStore=await OfflineStore.open({userId:'access-user',passphrase:'access policy test phrase'});
     const accessContext={...c,userId:'access-user',user:{id:'access-user'},ppmFormId:'access-form'};
