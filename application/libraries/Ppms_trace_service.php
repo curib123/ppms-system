@@ -141,12 +141,7 @@ class Ppms_trace_service
     private function accessibleForms($actor, $requested = NULL)
     {
         if ($requested) { $this->auth->access($actor, $requested); return array($requested); }
-        $ids = array();
-        foreach ($this->store->rows('SELECT id FROM PpmForm ORDER BY id') as $form) {
-            try { $this->auth->access($actor, $form['id']); $ids[] = $form['id']; }
-            catch (Ppms_problem $error) { if ($error->status !== 403) { throw $error; } }
-        }
-        return $ids;
+        return $this->auth->visibleFormIds($actor);
     }
     public function search($actor, $query = array())
     {
@@ -165,66 +160,9 @@ class Ppms_trace_service
     }
     public function tree($actor, $outputId, $query = array())
     {
-        $max = max(1, min(250, (int) ($query['maxNodes'] ?? 100)));
-        $forms = array_flip($this->accessibleForms($actor));
-        $root = $this->graphOutput($outputId);
-        if (!$root || !isset($forms[$root['ppmFormId']])) { throw new Ppms_problem('TRACE_OUTPUT_NOT_FOUND', 404); }
-        $nodes = array($outputId => $root);
-        $edges = array();
-        $queue = array($outputId);
-        $seen = array();
-        $truncated = FALSE;
-        while ($queue) {
-            $id = array_shift($queue);
-            if (isset($seen[$id])) { continue; }
-            $seen[$id] = TRUE;
-            $node = $nodes[$id];
-            $neighbors = array();
-            $upstreamRows = $this->store->rows('SELECT o.id,o.recordId,o.revisionId,o.outputKey,o.outputCode,o.status,o.sourcePath,
-                v.revisionNo,r.recordCode,r.archivedAt,t.ppmFormId,f.ppmCode,f.title,l.downstreamInputKey
-                FROM PpmTraceLink l JOIN PpmTraceOutput o ON o.id=l.sourceTraceOutputId JOIN PpmRecordRevision v ON v.id=o.revisionId
-                JOIN PpmRecord r ON r.id=o.recordId JOIN PpmTemplateVersion t ON t.id=r.templateVersionId JOIN PpmForm f ON f.id=t.ppmFormId
-                WHERE l.downstreamRevisionId=? ORDER BY l.id LIMIT ?', array($node['revisionId'], $max + 1));
-            if (count($upstreamRows) > $max) { $truncated = TRUE; }
-            foreach ($upstreamRows as $upstream) {
-                $path = $upstream['downstreamInputKey']; unset($upstream['downstreamInputKey']); $upstream['type'] = 'output';
-                $neighbors[] = array($upstream, $upstream['id'], $id, $path);
-            }
-            if ($node['type'] === 'output') {
-                $children = $this->store->rows('SELECT o.id,o.outputKey,o.outputCode,o.status,o.sourcePath,
-                    v.id AS revisionId,v.recordId,v.revisionNo,r.recordCode,r.archivedAt,t.ppmFormId,f.ppmCode,f.title,l.downstreamInputKey
-                    FROM PpmTraceLink l JOIN PpmRecordRevision v ON v.id=l.downstreamRevisionId JOIN PpmRecord r ON r.id=v.recordId
-                    JOIN PpmTemplateVersion t ON t.id=r.templateVersionId JOIN PpmForm f ON f.id=t.ppmFormId
-                    LEFT JOIN PpmTraceOutput o ON o.revisionId=v.id WHERE l.sourceTraceOutputId=? ORDER BY v.createdAt,v.id,o.id LIMIT ?', array($id, $max + 1));
-                if (count($children) > $max) { $truncated = TRUE; }
-                foreach ($children as $child) {
-                    $path = $child['downstreamInputKey']; unset($child['downstreamInputKey']);
-                    $child['type'] = $child['id'] ? 'output' : 'revision';
-                    if (!$child['id']) { $child['id'] = 'revision:'.$child['revisionId']; $child['status'] = $child['archivedAt'] ? 'DELETED' : 'RECORDED'; }
-                    $neighbors[] = array($child, $id, $child['id'], $path);
-                }
-            }
-            foreach ($neighbors as $neighbor) {
-                list($other, $from, $to, $path) = $neighbor;
-                if (!$other || !isset($forms[$other['ppmFormId']])) { continue; }
-                if (!isset($nodes[$other['id']])) {
-                    if (count($nodes) >= $max) { $truncated = TRUE; continue; }
-                    $nodes[$other['id']] = $other;
-                    $queue[] = $other['id'];
-                }
-                $key = $from.'|'.$to.'|'.$path;
-                if (count($edges) >= $max * 8 && !isset($edges[$key])) { $truncated = TRUE; continue; }
-                $edges[$key] = array('source' => $from, 'target' => $to, 'inputPath' => $path);
-            }
-        }
-        return array('root' => $outputId, 'nodes' => array_values($nodes), 'edges' => array_values($edges), 'truncated' => $truncated, 'maxNodes' => $max);
-    }
-    private function graphOutput($id)
-    {
-        $row = $this->store->row('SELECT o.id,o.recordId,o.revisionId,o.outputKey,o.outputCode,o.status,o.sourcePath,v.revisionNo,r.recordCode,r.archivedAt,t.ppmFormId,f.ppmCode,f.title
-            FROM PpmTraceOutput o JOIN PpmRecordRevision v ON v.id=o.revisionId JOIN PpmRecord r ON r.id=o.recordId
-            JOIN PpmTemplateVersion t ON t.id=r.templateVersionId JOIN PpmForm f ON f.id=t.ppmFormId WHERE o.id=?', array($id));
-        return $row ? $row + array('type' => 'output') : NULL;
+        $ci =& get_instance();
+        $ci->load->library('ppms_trace_graph_service');
+        return $ci->ppms_trace_graph_service->tree($actor, $outputId, $query);
     }
     /** Resolve protected trace values from verified output IDs before validation. */
     public function populate($actor, $form, $data, $definition, $selections, $recordId)
@@ -409,50 +347,9 @@ class Ppms_trace_service
     }
     public function retire($actor, $record, $newRevisionId, $reason, $context)
     {
-        $queue = array($record);
-        $visited = array();
-        $rootHadOutputs = FALSE;
-        while ($queue) {
-            $current = array_shift($queue);
-            if (isset($visited[$current['id']])) { continue; }
-            $visited[$current['id']] = TRUE;
-            // Every form's feed sequence is allocated while holding its form lock.
-            // InnoDB deadlocks from competing dependency traversals are retried.
-            $this->store->lockForm($current['ppmFormId']);
-            $outputs = $this->store->rows('SELECT * FROM PpmTraceOutput WHERE recordId=? AND status IN (\'PUBLISHED\',\'LINKED_DOWNSTREAM\') FOR UPDATE', array($current['id']));
-            if ($current['id'] === $record['id']) { $rootHadOutputs = (bool) $outputs; }
-            $affected = array();
-            foreach ($outputs as $output) {
-                $this->store->execute('UPDATE PpmTraceOutput SET status=\'SUPERSEDED\' WHERE id=?', array($output['id']));
-                $output['status'] = 'SUPERSEDED';
-                $this->store->event($current['ppmFormId'], 'TRACE_OUTPUT_RETIRED', $this->outputView($output), $current['id'], $output['revisionId'], $output['outputKey']);
-                // Locking reads see links committed by a transaction we waited for.
-                $links = $this->store->rows('SELECT l.id,r.id AS recordId,a.ppmFormId FROM PpmTraceLink l JOIN PpmRecordRevision v ON v.id=l.downstreamRevisionId
-                    JOIN PpmRecord r ON r.id=v.recordId JOIN AreaPpmAssignment a ON a.id=r.areaPpmAssignmentId
-                    WHERE l.sourceTraceOutputId=? AND l.isActive=1 AND r.archivedAt IS NULL
-                    AND (r.currentRevisionNo=v.revisionNo OR EXISTS (SELECT 1 FROM PpmTraceOutput live WHERE live.revisionId=v.id AND live.status IN (\'PUBLISHED\',\'LINKED_DOWNSTREAM\'))) FOR UPDATE', array($output['id']));
-                foreach ($links as $link) {
-                    $affected[] = $link['id'];
-                    if (!isset($visited[$link['recordId']])) { $queue[] = array('id' => $link['recordId'], 'ppmFormId' => $link['ppmFormId']); }
-                }
-            }
-            if ($affected) {
-                $id = Ppms_values::id();
-                $this->store->insert('TraceRevalidation', array('id' => $id, 'triggerRevisionId' => $newRevisionId, 'reason' => $reason));
-                foreach (array_unique($affected) as $link) { $this->store->insert('TraceRevalidationItem', array('id' => Ppms_values::id(), 'revalidationId' => $id, 'traceLinkId' => $link)); }
-                $this->store->audit($actor, 'REVALIDATION_CREATED', 'TraceRevalidation', $id, array('affectedLinks' => count($affected), 'reason' => $reason), $context);
-            }
-            if ($current['id'] !== $record['id']) {
-                // Dependency propagation is an internal write: the source author
-                // need not have read access to every downstream form. The feed
-                // is still read only through each recipient form's access rules.
-                $ci =& get_instance();
-                $ci->load->library('ppms_record_service');
-                $snapshot = $ci->ppms_record_service->projection($actor, $current['id'], FALSE);
-                $this->store->event($current['ppmFormId'], 'RECORD_REVISION', $snapshot, $current['id'], $snapshot['revision']['id']);
-            }
-        }
-        return $rootHadOutputs;
+        $ci =& get_instance();
+        $ci->load->library('ppms_trace_retirement_service');
+        return $ci->ppms_trace_retirement_service->retire($actor, $record, $newRevisionId, $reason, $context);
     }
     public function hasPendingImpact($recordId)
     {
