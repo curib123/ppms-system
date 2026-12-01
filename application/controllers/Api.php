@@ -48,6 +48,14 @@ class Api extends CI_Controller
         foreach ($query as $value) { if (!is_scalar($value)) { throw new Ppms_problem('INVALID_QUERY'); } }
         if ($method === 'GET' && $path === 'me') { return $this->ppms_auth_service->publicUser($actor); }
         if ($method === 'POST' && $path === 'auth/logout') { return $this->ppms_auth_service->logout($actor); }
+        if ($path === 'auth/mfa' || strpos($path, 'auth/mfa/') === 0) {
+            $this->load->library('ppms_mfa_service');
+            if ($method === 'GET' && $path === 'auth/mfa') { return $this->ppms_mfa_service->status($actor); }
+            if ($method === 'POST' && preg_match('#^auth/mfa/(enroll|confirm|disable|recovery-codes)$#D', $path, $match)) {
+                return $this->ppms_mfa_service->manage($actor, $match[1], $input);
+            }
+            throw new Ppms_problem('ENDPOINT_NOT_FOUND', 404);
+        }
         $this->load->library(array('ppms_account_service','ppms_admin_service'));
         if ($method === 'POST' && $path === 'auth/password') { return $this->ppms_account_service->password($actor, $input); }
         if ($path === 'users') {

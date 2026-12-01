@@ -155,18 +155,45 @@ class SyncRegressions(unittest.TestCase):
         self.assertEqual(view['revision']['dataJson']['value'], 'server-current')
         self.assertEqual(view['record']['currentRevisionNo'], 2)
 
+    def test_04b_reviewed_unattempted_dependency_uses_new_identity_and_existing_recovery_protocol(self):
+        context, fields, proof = self.context()
+        record = 'reviewed-dependency-' + secrets.token_hex(6)
+        self.assertEqual(self.batch(context, [self.mutation(record, fields, proof)])['status'], 'ACCEPTED')
+        stale = self.mutation(record, {}, proof, 'UPDATE_DRAFT', 0, 'stale predecessor')
+        self.assertEqual(self.batch(context, [stale])['results'][0]['status'], 'CONFLICT')
+        unattempted_id = secrets.token_hex(16)
+        reviewed = self.mutation(record, {}, proof, 'UPDATE_DRAFT', 1, 'reviewed descendant')
+        reviewed.update(recoveryOfMutationId=unattempted_id, recoverySource='LOCAL_UNATTEMPTED',
+                        recoveryReason='Compared the never-sent descendant with the current server version')
+        accepted = self.batch(context, [reviewed])
+        self.assertEqual(accepted['results'][0]['status'], 'APPLIED', accepted)
+        self.assertEqual(accepted['results'][0]['revisionNo'], 2)
+        self.assertEqual(sql('SELECT COUNT(*) FROM SyncMutationReceipt WHERE clientMutationId=' + quote(unattempted_id)), '0')
+        self.assertEqual(sql('SELECT status FROM SyncMutationReceipt WHERE clientMutationId=' + quote(stale['clientMutationId'])), 'CONFLICT')
+        source = sql("SELECT JSON_UNQUOTE(JSON_EXTRACT(afterJson,'$.source')) FROM AuditLog WHERE entityType='SyncMutationReceipt' AND JSON_UNQUOTE(JSON_EXTRACT(afterJson,'$.recoveryOfMutationId'))=" + quote(unattempted_id))
+        self.assertEqual(source, 'CLIENT_DECLARED_UNATTEMPTED')
+        self.assertEqual(self.batch(context, [reviewed])['results'][0]['receiptId'], accepted['results'][0]['receiptId'])
+        unchanged_dependency = dict(reviewed, clientMutationId=secrets.token_hex(16), baseRevisionNo=2,
+                                    dependsOnMutationId=stale['clientMutationId'])
+        rejected = self.batch(context, [unchanged_dependency])
+        self.assertEqual(rejected['results'][0]['error'], 'DEPENDENCY_NOT_APPLIED')
+        current = self.api('GET', '/records/' + record, user='alice')
+        self.assertEqual(current['record']['currentRevisionNo'], 2)
+        self.assertEqual(current['revision']['dataJson']['value'], 'reviewed descendant')
+
     def test_05_bootstrap_pages_have_no_early_cursor_and_replay_crossing_changes(self):
         context, fields, proof = self.context()
         originals = [self.mutation('page-' + secrets.token_hex(6), fields, proof, value='x' * 9000) for _ in range(3)]
         self.assertEqual(self.batch(context, originals)['status'], 'ACCEPTED')
         ids = set(); page_token = None; terminal = None; page_count = 0; crossing = None
         while True:
-            body = dict(context, limit=1)
+            body = dict(context, limit=1, referencePaging=True)
             if page_token:
                 body['pageToken'] = page_token
             page = self.api('POST', '/sync/bootstrap', body, user='alice')
             page_count += 1
-            self.assertLessEqual(len(page['records']) + len(page['templates']) + sum(len(s['outputs']) for s in page['sources']), 1)
+            self.assertLessEqual(len(page['records']) + len(page['templates']) + len(page['areaAssignments'])
+                                 + len(page['personnel']) + sum(len(s['outputs']) for s in page['sources']), 1)
             ids.update(v['record']['id'] for v in page['records'])
             if page_count == 1:
                 crossing = self.mutation('crossing-' + secrets.token_hex(6), fields, proof)
@@ -280,6 +307,72 @@ class SyncRegressions(unittest.TestCase):
             self.assertEqual(sql('SELECT COUNT(*) FROM SyncMutationReceipt WHERE clientMutationId=' + quote(new_batch['mutations'][0]['clientMutationId'])), '0')
         finally:
             sql("UPDATE SystemSetting SET valueJson=" + quote(original_setting) + " WHERE `key`='sync.batchSize'")
+
+    def test_10_bootstrap_reference_collections_are_complete_and_bounded(self):
+        context, fields, _ = self.context()
+        prefix = 'reference-' + secrets.token_hex(5)
+        expected_users = {prefix + '-' + str(n).zfill(3) for n in range(207)}
+        sql('INSERT INTO User (id,email,username,displayName,passwordHash,role,updatedAt) VALUES ' + ','.join(
+            '(' + ','.join([quote(uid), quote(uid + '@example.test'), quote(uid), quote('Personnel ' + uid),
+                           "'!'", "'PERSONNEL'", 'UTC_TIMESTAMP(3)']) + ')' for uid in sorted(expected_users)))
+        sql('INSERT INTO PersonnelPpmAssignment (id,userId,ppmFormId,updatedAt) VALUES ' + ','.join(
+            '(' + ','.join([quote(uid), quote(uid), quote(context['ppmFormId']), 'UTC_TIMESTAMP(3)']) + ')' for uid in sorted(expected_users)))
+        expected_assignments = {prefix + '-area-' + str(n).zfill(3) for n in range(207)}
+        sql('INSERT INTO AreaPpmAssignment (id,areaId,ppmFormId,updatedAt) VALUES ' + ','.join(
+            '(' + ','.join([quote(aid), quote(self.area), quote(context['ppmFormId']), 'UTC_TIMESTAMP(3)']) + ')' for aid in sorted(expected_assignments)))
+        users, assignments, token, pages = set(), set(), None, 0
+        while True:
+            body = dict(context, limit=31, maxBytes=16384, referencePaging=True)
+            if token:
+                body['pageToken'] = token
+            page = self.api('POST', '/sync/bootstrap', body, user='alice')
+            pages += 1
+            self.assertTrue(page['referencePaging'])
+            self.assertLessEqual(len(page['records']) + len(page['templates']) + len(page['areaAssignments'])
+                                 + len(page['personnel']) + sum(len(s['outputs']) for s in page['sources']), 31)
+            for person in page['personnel']:
+                self.assertNotIn(person['id'], users)
+                users.add(person['id'])
+            for assignment in page['areaAssignments']:
+                self.assertNotIn(assignment['id'], assignments)
+                assignments.add(assignment['id'])
+            if not page['hasMore']:
+                self.assertTrue(all('cursorToken' in source for source in page['sources']))
+                break
+            self.assertTrue(all('cursorToken' not in source for source in page['sources']))
+            token = page['pageToken']
+            self.assertLess(pages, 30)
+        self.assertEqual(users, expected_users | {'test-alice', 'test-bob'})
+        self.assertEqual(assignments, expected_assignments | {fields['areaPpmAssignmentId']})
+        self.assertGreater(pages, 10)
+        outdated = self.api('POST', '/sync/bootstrap', context, user='alice', expected=426)
+        self.assertEqual(outdated['error'], 'CLIENT_UPDATE_REQUIRED')
+        self.assertEqual(outdated['details']['capability'], 'referencePaging')
+
+    def test_11_old_shell_receives_complete_metadata_on_every_bootstrap_page(self):
+        context, fields, proof = self.context(trace=True)
+        mutation = self.mutation('legacy-page-' + secrets.token_hex(6), fields, proof)
+        self.batch(context, [mutation])
+        self.api('PUT', '/forms/' + context['ppmFormId'] + '/access/test-alice',
+                 {'canView': True, 'canCreate': True, 'canEdit': True, 'canPublish': True})
+        self.api('POST', '/records/' + mutation['recordId'] + '/publish', {'baseRevisionNo': 1}, user='alice')
+        token, pages = None, 0
+        while True:
+            body = dict(context, limit=1)
+            if token:
+                body['pageToken'] = token
+            page = self.api('POST', '/sync/bootstrap', body, user='alice')
+            pages += 1
+            self.assertFalse(page['referencePaging'])
+            self.assertEqual({row['id'] for row in page['areaAssignments']}, {fields['areaPpmAssignmentId']})
+            self.assertEqual({row['id'] for row in page['personnel']}, {'test-alice', 'test-bob'})
+            if not page['hasMore']:
+                break
+            token = page['pageToken']
+            changed = self.api('POST', '/sync/bootstrap', dict(body, pageToken=token, referencePaging=True), user='alice', expected=403)
+            self.assertEqual(changed['error'], 'BOOTSTRAP_PROOF_MISMATCH')
+            self.assertLess(pages, 10)
+        self.assertGreaterEqual(pages, 3)
 
 
 if __name__ == '__main__':

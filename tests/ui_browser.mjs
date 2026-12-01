@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 import { chooseOption, assertSharedTheme, verifyDesignSystem } from "./design_browser.mjs";
 import { verifyViewport } from "./viewport_browser.mjs";
 import { verifyBuilder } from "./builder_browser.mjs";
+import { verifyWorkspace, verifyMfaWorkspace } from "./workspace_browser.mjs";
 import { createUuid } from "../public/assets/ppms/uuid.js";
 
 const base = process.env.PPMS_UI_URL;
@@ -433,12 +434,16 @@ try {
     .getByRole("dialog")
     .getByLabel("Position", { exact: true })
     .fill("Quality supervisor");
+  await admin.getByRole("dialog").getByLabel("Reviewer name", { exact: true }).fill("Printed reviewer reference");
   await admin.getByRole("button", { name: "Save review", exact: true }).click();
   await until(
     async () =>
       (await api(`/records/${recordId}`)).reviewReference.status === "APPROVED",
     "Review was not persisted",
   );
+  await admin.locator(".review-account").filter({ hasText: "@admin" }).first().waitFor();
+  assert.ok((await admin.locator(".review-reference-details").textContent()).includes("Printed reviewer reference"));
+  results.push("custom printed reviewer references remain distinct from authoritative account attribution");
   await admin
     .locator('.form-document [data-path="entries.0.quantity"]')
     .fill("8");
@@ -787,6 +792,33 @@ try {
     "background pulls cannot upgrade the edit base of a stale dirty document or silently overwrite server data",
   );
 
+  // Feed publication updates the encrypted template cache while the current
+  // context stays mounted. A new entry must choose that newest active version.
+  const liveTemplate = await api(`/templates/${nextTemplate.id}/duplicate`, {
+    method: "POST", body: { versionLabel: "Background publication successor" },
+  });
+  await api(`/templates/${liveTemplate.id}/publish`, {
+    method: "POST", body: { expectedEditHash: liveTemplate.editHash },
+  });
+  await mobile.getByRole("button", { name: "Sync now", exact: true }).click();
+  await until(async () => mobile.evaluate(async ({ templateId }) => {
+    const { OfflineStore } = await import("/assets/ppms/offline.js");
+    const store = await OfflineStore.open({ userId: "test-alice", passphrase: "UI acceptance vault passphrase 2026" });
+    const template = await store.get("templates", templateId);
+    await store.lock();
+    return Number(template?.isActive) === 1;
+  }, { templateId: liveTemplate.id }), "Background publication did not reach the offline cache");
+  await mobile.locator('.main-nav [data-page="records"]').click();
+  await mobile.locator("#workspace > .section-heading").getByRole("button", { name: "New record", exact: true }).click();
+  await mobile.locator(".record-heading p").waitFor();
+  assert.ok((await mobile.locator(".record-heading p").textContent()).includes(`template v${liveTemplate.versionNo}`));
+  await mobile.locator('.main-nav [data-page="records"]').click();
+  await openListedRecord(mobile, mobileId);
+  results.push("new records select the active template delivered by a background feed without reopening the form context");
+
+  const workspaceChecks = await verifyWorkspace({ mobile, mobileContext, form, code, mobileId, password, api, until });
+  results.push(...workspaceChecks.checks);
+
   // Component-level browser checks use the same production modules, without
   // replacing any network business logic or using an alternative renderer.
   const { page: rendering } = await newPage();
@@ -838,6 +870,8 @@ try {
   results.push(...viewport.checks);
   const builder = await verifyBuilder({ newPage, login, api, artifacts });
   results.push(...builder.checks);
+  const mfaWorkspace = await verifyMfaWorkspace({ newPage, login, password });
+  results.push(...mfaWorkspace.checks);
   assert.deepEqual(errors, [], "Unexpected uncaught browser errors");
   await writeFile(
     `${artifacts}/ui-results.json`,

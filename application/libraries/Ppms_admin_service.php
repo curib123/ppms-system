@@ -27,7 +27,7 @@ class Ppms_admin_service
         $personnel = $this->store->rows('SELECT p.*,u.username,u.displayName FROM PersonnelPpmAssignment p JOIN User u ON u.id=p.userId
             WHERE p.ppmFormId=?'.($admin ? '' : ' AND p.userId=?').' ORDER BY u.username', $admin ? array($form) : array($form, $actor['id']));
         $leases = $this->store->rows('SELECT ppmFormId,deviceId,leaseVersion,revokedAt FROM PpmFormDeviceLease WHERE ppmFormId=? ORDER BY deviceId', array($form));
-        return array('areas' => $areas, 'personnel' => $personnel, 'leases' => $leases,
+        return array('plantTimezone' => ppms_config('PLANT_TIMEZONE', 'Asia/Manila'), 'areas' => $areas, 'personnel' => $personnel, 'leases' => $leases,
             'lease' => count($leases) === 1 ? $leases[0] : NULL);
     }
     public function userArea($actor, $userId, $areaId, $input)

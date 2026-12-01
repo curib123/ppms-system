@@ -4,6 +4,7 @@ import secrets
 import subprocess
 import unittest
 from datetime import datetime
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import api_integration as harness
@@ -497,6 +498,141 @@ class DomainRegressions(unittest.TestCase):
         historical = self.api('GET', '/records/' + downstream['record']['id'])
         self.assertEqual(historical['traceLinks'][0]['sourceTraceOutputId'], output['id'])
         self.assertEqual(historical['revision']['dataJson']['source'], 'RECOVERY-LOT')
+
+
+    def test_20_record_cursor_is_bound_and_resists_new_row_offset_shifts(self):
+        form = self.new_form({'fields': [{'key': 'value', 'label': 'Value', 'type': 'text'}]})
+        records = [self.record(form, {'value': str(n)}, batchNo='LOT%_' + str(n)) for n in range(4)]
+        ids = sorted(row['record']['id'] for row in records)
+        sql("UPDATE PpmRecord SET updatedAt='2020-01-01 00:00:00' WHERE areaPpmAssignmentId='" + form['assignment'] + "'")
+        params = {'formId': form['form'], 'paging': 'cursor', 'limit': 2}
+        first = self.api('GET', '/records?' + urlencode(params))
+        self.assertIsNone(first['total'])
+        self.assertIsNone(first['nextOffset'])
+        self.assertEqual([row['record']['id'] for row in first['items']], ids[:2])
+        self.assertTrue(first['hasMore'])
+        new = self.record(form, {'value': 'new'}, batchNo='LOTaa')
+        second = self.api('GET', '/records?' + urlencode(dict(params, cursor=first['nextCursor'])))
+        self.assertEqual([row['record']['id'] for row in second['items']], ids[2:])
+        self.assertFalse(second['hasMore'])
+        self.assertNotIn(new['record']['id'], [row['record']['id'] for row in second['items']])
+        mismatch = self.api('GET', '/records?' + urlencode(dict(params, cursor=first['nextCursor'], q='LOT')), expected=409)
+        self.assertEqual(mismatch['error'], 'RECORD_CURSOR_MISMATCH')
+        self.api('GET', '/records?' + urlencode(dict(params, cursor=first['nextCursor'] + 'x')), expected=403)
+        exact = self.api('GET', '/records?' + urlencode({'formId': form['form'], 'q': 'LOT%_1', 'searchMode': 'exact'}))
+        self.assertEqual(exact['total'], 1)
+        prefix = self.api('GET', '/records?' + urlencode({'formId': form['form'], 'q': 'LOT%_', 'searchMode': 'prefix'}))
+        self.assertEqual(prefix['total'], 4)
+        substring = self.api('GET', '/records?' + urlencode({'formId': form['form'], 'q': 'T%_'}))
+        self.assertEqual(substring['total'], 4)
+        self.api('GET', '/records?' + urlencode({'searchMode': 'arbitrary'}), expected=422)
+
+    def test_21_summary_review_keeps_account_attribution_separate_from_labels(self):
+        form = self.new_form({'fields': [{'key': 'value', 'label': 'Value', 'type': 'text'}]})
+        original = self.record(form, {'value': 'review'})
+        reviewed = self.api('POST', '/records/' + original['record']['id'] + '/review', {
+            'status': 'APPROVED', 'baseRevisionNo': 1, 'expectedReviewVersion': 0,
+            'reviewerName': 'Printed reference name', 'reviewerPosition': 'Printed position'})
+        reference = reviewed['reviewReference']
+        self.assertEqual(reference['reviewerName'], 'Printed reference name')
+        self.assertEqual(reference['reviewerAccount']['id'], 'test-admin')
+        self.assertEqual(reference['updatedByAccount']['id'], 'test-admin')
+        self.assertEqual(reference['reviewerAccount']['username'], 'admin')
+        self.assertNotIn('passwordHash', reference['reviewerAccount'])
+        summary = self.api('GET', '/records?formId=' + form['form'])['items'][0]
+        self.assertEqual(summary['reviewReference'], reference)
+        for key in ('record', 'openConflictCount', 'pendingRevalidationCount', 'deleted'):
+            self.assertEqual(summary[key], reviewed[key])
+        self.assertNotIn('dataJson', summary['revision'])
+        self.assertNotIn('traceLinks', summary)
+
+    def test_22_trace_neighbor_pages_expand_every_exact_revision_branch(self):
+        source = self.new_form({'fields': [{'key': 'code', 'label': 'Code', 'type': 'text'}]}, [self.external_rule()])
+        target = self.new_form({'fields': [{'key': 'source', 'label': 'Source', 'type': 'trace-code'}]},
+                               [self.external_rule(path='source'), self.external_rule(key='second', path='source')])
+        connection = self.connect(source, target)
+        output = self.publish(self.record(source, {'code': 'PAGED-BRANCH'}))
+        expected = set()
+        for _ in range(5):
+            child = self.record(target, {'source': 'PAGED-BRANCH'}, [self.selection(connection, output)])
+            published = self.api('POST', '/records/' + child['record']['id'] + '/publish', {'baseRevisionNo': 1})
+            expected.update(row['id'] for row in published['outputs'])
+        base = '/trace/outputs/' + output['id'] + '/tree'
+        overview = self.api('GET', base + '?maxNodes=2')
+        self.assertTrue(overview['truncated'])
+        self.assertIn(output['id'], overview['expandableRoots'])
+        found, cursor = set(), None
+        while True:
+            params = {'mode': 'neighbors', 'direction': 'downstream', 'limit': 3}
+            if cursor:
+                params['cursor'] = cursor
+            page = self.api('GET', base + '?' + urlencode(params))
+            self.assertLessEqual(len(page['nodes']), 4)
+            children = {row['id'] for row in page['nodes']} - {output['id']}
+            self.assertFalse(found & children)
+            found |= children
+            self.assertEqual(page['mode'], 'neighbors')
+            if not page['hasMore']:
+                break
+            cursor = page['nextCursor']
+        self.assertEqual(found, expected)
+        upstream = self.api('GET', '/trace/' + next(iter(expected)) + '/tree?mode=neighbors&direction=upstream')
+        self.assertIn(output['id'], {row['id'] for row in upstream['nodes']})
+        revision_root = self.api('GET', '/trace/revision:' + child['revision']['id'] + '/tree?mode=neighbors&direction=upstream')
+        self.assertEqual(revision_root['root'], 'revision:' + child['revision']['id'])
+        self.assertIn(output['id'], {row['id'] for row in revision_root['nodes']})
+        self.api('GET', base + '?mode=neighbors', user='outsider', expected=404)
+        wrong_scope = self.api('GET', base + '?' + urlencode({'mode': 'neighbors', 'direction': 'upstream', 'cursor': cursor}), expected=409)
+        self.assertEqual(wrong_scope['error'], 'TRACE_CURSOR_MISMATCH')
+
+    def test_23_trace_budget_overflow_rolls_back_revision_and_all_descendants(self):
+        source = self.new_form({'fields': [{'key': 'code', 'label': 'Code', 'type': 'text'}]}, [self.external_rule()])
+        middle = self.new_form({'fields': [{'key': 'source', 'label': 'Source', 'type': 'trace-code'}]}, [self.external_rule(path='source')])
+        target = self.new_form({'fields': [{'key': 'source', 'label': 'Source', 'type': 'trace-code'}]})
+        ab, bc = self.connect(source, middle), self.connect(middle, target)
+        original = self.record(source, {'code': 'ATOMIC-BUDGET'})
+        output = self.publish(original)
+        second = self.record(middle, {'source': 'ATOMIC-BUDGET'}, [self.selection(ab, output)])
+        second_output = self.publish(second)
+        leaf = self.record(target, {'source': 'ATOMIC-BUDGET'}, [self.selection(bc, second_output)])
+        before_events = sql('SELECT COUNT(*) FROM SyncChangeEvent')
+        before_impacts = sql('SELECT COUNT(*) FROM TraceRevalidationItem')
+        original_base = self.base
+        with harness.socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        # A second real API process uses lower operator limits against the same
+        # disposable fixture; ordinary requests cannot control the budget.
+        worker = subprocess.Popen(PHP + ['-S', '127.0.0.1:' + str(port), '-t', 'public', 'public/router.php'], cwd=ROOT,
+                                  env=dict(self.env, TRACE_RETIRE_MAX_RECORDS='2'), stdout=self.log, stderr=self.log)
+        try:
+            for _ in range(50):
+                try:
+                    with harness.socket.create_connection(('127.0.0.1', port), timeout=0.1):
+                        break
+                except OSError:
+                    harness.time.sleep(0.05)
+            self.base = 'http://127.0.0.1:' + str(port) + '/api/v1'
+            mutation = {'clientMutationId': secrets.token_hex(16), 'baseRevisionNo': 1, 'dataJson': {'code': 'AFTER-BUDGET'}}
+            rejected = self.api('PATCH', '/records/' + original['record']['id'], mutation)
+            self.assertEqual(rejected['result']['error'], 'TRACE_PROPAGATION_LIMIT_EXCEEDED')
+            self.assertEqual(rejected['result']['details']['resource'], 'records')
+            self.assertEqual(rejected['record']['record']['currentRevisionNo'], 1)
+            self.assertEqual(sql('SELECT COUNT(*) FROM SyncChangeEvent'), before_events)
+            self.assertEqual(sql('SELECT COUNT(*) FROM TraceRevalidationItem'), before_impacts)
+            for oid in (output['id'], second_output['id']):
+                self.assertEqual(sql("SELECT status FROM PpmTraceOutput WHERE id='" + oid + "'"), 'LINKED_DOWNSTREAM')
+            self.assertEqual(self.api('PATCH', '/records/' + original['record']['id'], mutation)['result'], rejected['result'])
+        finally:
+            self.base = original_base
+            worker.terminate()
+            worker.wait(timeout=5)
+        # The rejected receipt stays immutable; a new reviewed edit under the
+        # original limits invalidates the complete graph atomically.
+        changed = self.edit(original, {'code': 'AFTER-BUDGET'})
+        self.assertEqual(changed['record']['currentRevisionNo'], 2)
+        self.assertGreater(self.api('GET', '/records/' + leaf['record']['id'])['pendingRevalidationCount'], 0)
+        self.assertEqual(sql("SELECT status FROM PpmTraceOutput WHERE id='" + second_output['id'] + "'"), 'SUPERSEDED')
 
 
 if __name__ == '__main__':

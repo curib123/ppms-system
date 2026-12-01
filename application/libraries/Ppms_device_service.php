@@ -148,7 +148,7 @@ class Ppms_device_service
                 'leaseVersion' => $version, 'authVersion' => (int) ($actor['authVersion'] ?? 1), 'issuedAt' => time(), 'expiresAt' => time() + $hours * 3600);
             $proof = $this->sign($claims);
             $this->store->execute('UPDATE ClientDevice SET offlineAccessIssuedAt=UTC_TIMESTAMP(3),offlineAccessExpiresAt=?,lastSeenAt=UTC_TIMESTAMP(3) WHERE id=?', array(gmdate('Y-m-d H:i:s', $claims['expiresAt']), $device));
-            return $claims + array('authorProof' => $proof,
+            return $claims + array('authorProof' => $proof, 'plantTimezone' => ppms_config('PLANT_TIMEZONE', 'Asia/Manila'),
                 'maxBatchSize' => max(1, min(500, (int) $this->store->setting('sync.batchSize', 50))));
         });
     }

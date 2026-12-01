@@ -30,12 +30,10 @@ class Ppms_record_service
         if ($authorize) { $this->auth->access($actor, $record['ppmFormId']); }
         $revision = $summary ? $this->store->row('SELECT id,recordId,revisionNo,status,dataHash,isTraceCritical,createdAt,submittedAt,correctionReason
             FROM PpmRecordRevision WHERE recordId=? AND revisionNo=?', array($id, $record['currentRevisionNo'])) : $this->revision($record);
-        $review = $this->store->row('SELECT * FROM ReviewReference WHERE recordId=?', array($id));
-        if ($review) { $review['version'] = (int) $review['version']; $review['isCurrent'] = (int) $review['reviewedRevisionNo'] === $record['currentRevisionNo']; }
+        $review = $this->reviewView($record, $this->store->row('SELECT * FROM ReviewReference WHERE recordId=?', array($id)));
         $result = array('record' => $record, 'revision' => $revision,
             'openConflictCount' => (int) $this->store->row("SELECT COUNT(*) AS n FROM SyncConflict WHERE recordId=? AND status='OPEN'", array($id))['n'],
-            'reviewReference' => $review ?: array('recordId' => $id, 'reviewerUserId' => NULL, 'reviewerName' => '', 'reviewerPosition' => '',
-                'status' => 'PENDING_REVIEW', 'reviewedAt' => NULL, 'remarks' => NULL, 'version' => 0, 'reviewedRevisionNo' => NULL, 'isCurrent' => FALSE),
+            'reviewReference' => $review,
             'deleted' => $record['archivedAt'] !== NULL);
         if ($summary) {
             $result['summary'] = TRUE;
@@ -47,6 +45,23 @@ class Ppms_record_service
         $impacts = $this->revalidations($actor, $record['ppmFormId'], $id, $authorize);
         return $result + array('traceLinks' => $this->store->rows('SELECT * FROM PpmTraceLink WHERE downstreamRevisionId=? ORDER BY downstreamInputKey,id', array($revision['id'])),
             'revalidations' => $impacts['items'], 'revalidationTotal' => $impacts['total'], 'pendingRevalidationCount' => $impacts['pending']);
+    }
+    /** Account identities are authoritative; entered review labels are references. */
+    public function reviewView($record, $review, $accounts = NULL)
+    {
+        if (!$review) {
+            return array('recordId' => $record['id'], 'reviewerUserId' => NULL, 'reviewerName' => '', 'reviewerPosition' => '',
+                'status' => 'PENDING_REVIEW', 'reviewedAt' => NULL, 'remarks' => NULL, 'version' => 0, 'reviewedRevisionNo' => NULL,
+                'isCurrent' => FALSE, 'reviewerAccount' => NULL, 'updatedByAccount' => NULL);
+        }
+        $review['version'] = (int) $review['version'];
+        $review['isCurrent'] = $review['reviewedRevisionNo'] !== NULL && (int) $review['reviewedRevisionNo'] === $record['currentRevisionNo'];
+        foreach (array('reviewerUserId' => 'reviewerAccount', 'updatedBy' => 'updatedByAccount') as $key => $field) {
+            $userId = $review[$key] ?? NULL;
+            $review[$field] = $userId === NULL ? NULL : ($accounts === NULL
+                ? $this->store->row('SELECT id,username,displayName,role FROM User WHERE id=?', array($userId)) : ($accounts[$userId] ?? NULL));
+        }
+        return $review;
     }
     public function view($actor, $id)
     {
@@ -96,52 +111,9 @@ class Ppms_record_service
     }
     public function listing($actor, $query = array())
     {
-        $requested = $query['ppmFormId'] ?? $query['formId'] ?? NULL;
-        $forms = array();
-        if ($requested) { $this->auth->access($actor, $requested); $forms[] = $requested; }
-        else {
-            foreach ($this->store->rows('SELECT id FROM PpmForm ORDER BY id') as $form) {
-                try { $this->auth->access($actor, $form['id']); $forms[] = $form['id']; }
-                catch (Ppms_problem $error) { if ($error->status !== 403) { throw $error; } }
-            }
-        }
-        $page = max(1, min(1000000, (int) ($query['page'] ?? 1)));
-        $limit = max(1, min(100, (int) ($query['limit'] ?? 25)));
-        $offset = isset($query['offset']) ? (int) $query['offset'] : ($page - 1) * $limit;
-        if ($offset < 0 || $offset > 100000000 || (isset($query['offset']) && (string) $offset !== (string) $query['offset'])) { throw new Ppms_problem('INVALID_RECORD_OFFSET'); }
-        $summary = ($query['summary'] ?? 'true') !== 'false';
-        $budget = max(16384, min(4194304, (int) ($query['maxBytes'] ?? 1048576)));
-        if (!$forms) { return array('items' => array(), 'page' => $page, 'limit' => $limit, 'total' => 0, 'summary' => $summary, 'hasMore' => FALSE, 'nextOffset' => NULL); }
-        $text = trim((string) ($query['q'] ?? ''));
-        if (mb_strlen($text) > 191) { throw new Ppms_problem('INVALID_SEARCH'); }
-        $where = ' FROM PpmRecord r JOIN AreaPpmAssignment a ON a.id=r.areaPpmAssignmentId LEFT JOIN ReviewReference w ON w.recordId=r.id WHERE a.ppmFormId IN ('.implode(',', array_fill(0, count($forms), '?')).')';
-        $args = $forms;
-        if (($query['includeDeleted'] ?? '') !== 'true') { $where .= ' AND r.archivedAt IS NULL'; }
-        if ($text !== '') {
-            $where .= " AND (LOCATE(?,r.id)>0 OR LOCATE(?,COALESCE(r.recordCode,''))>0 OR LOCATE(?,COALESCE(r.batchNo,''))>0 OR LOCATE(?,COALESCE(r.lotNo,''))>0)";
-            $args = array_merge($args, array($text, $text, $text, $text));
-        }
-        if (!empty($query['status'])) { $where .= ' AND r.status=?'; $args[] = Ppms_values::text($query, 'status'); }
-        if (!empty($query['reviewStatus'])) { $where .= " AND COALESCE(w.status,'PENDING_REVIEW')=?"; $args[] = Ppms_values::text($query, 'reviewStatus'); }
-        foreach (array('from' => '>=', 'to' => '<=') as $key => $operator) {
-            if (!empty($query[$key])) { $where .= ' AND r.productionDate'.$operator.'?'; $args[] = Ppms_values::date($query[$key]).($key === 'to' ? ' 23:59:59.999' : ' 00:00:00'); }
-        }
-        $total = (int) $this->store->row('SELECT COUNT(*) AS n'.$where, $args)['n'];
-        $size = $summary ? '' : ',(SELECT OCTET_LENGTH(v.dataJson) FROM PpmRecordRevision v WHERE v.recordId=r.id AND v.revisionNo=r.currentRevisionNo) AS dataBytes';
-        $rows = $this->store->rows('SELECT r.id'.$size.$where.' ORDER BY r.updatedAt DESC,r.id LIMIT ? OFFSET ?', array_merge($args, array($limit, $offset)));
-        $items = array(); $bytes = 0;
-        foreach ($rows as $row) {
-            if (!$summary && (int) $row['dataBytes'] > 4194304) { throw new Ppms_problem('RECORD_ITEM_TOO_LARGE', 413); }
-            if (!$summary && $items && $bytes + (int) $row['dataBytes'] > $budget) { break; }
-            $item = $this->projection($actor, $row['id'], TRUE, $summary);
-            $size = strlen(Ppms_values::json($item));
-            if ($size > 4194304) { throw new Ppms_problem('RECORD_ITEM_TOO_LARGE', 413); }
-            if ($items && $bytes + $size > $budget) { break; }
-            $items[] = $item; $bytes += $size;
-        }
-        $more = $offset + count($items) < $total;
-        return array('items' => $items, 'page' => $page, 'limit' => $limit, 'total' => $total,
-            'summary' => $summary, 'hasMore' => $more, 'nextOffset' => $more ? $offset + count($items) : NULL, 'byteLimit' => $budget);
+        $ci =& get_instance();
+        $ci->load->library('ppms_record_query_service');
+        return $ci->ppms_record_query_service->listing($actor, $query);
     }
     public function revalidations($actor, $form, $recordId = NULL, $authorize = TRUE, $query = array())
     {

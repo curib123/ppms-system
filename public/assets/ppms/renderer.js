@@ -872,6 +872,10 @@ export class FormRenderer {
           ),
         ),
       ),
+      ...(reference.reviewerAccount ? [el("p", { class: "review-account" },
+        `Reviewer account: ${reference.reviewerAccount.displayName} (@${reference.reviewerAccount.username}) · ${String(reference.reviewerAccount.role).toLowerCase().replaceAll("_", " ")}`)] : []),
+      ...(reference.updatedByAccount ? [el("p", { class: "review-account" },
+        `Recorded by: ${reference.updatedByAccount.displayName} (@${reference.updatedByAccount.username})`)] : []),
       ...(reference.reviewedRevisionNo && reference.isCurrent === false
         ? [
             el(

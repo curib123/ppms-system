@@ -123,6 +123,17 @@ class MigrationIntegration(unittest.TestCase):
             sql("UPDATE PpmsSchemaMigration SET checksum='" + original + "' WHERE version='202610230001_offline_sync'")
         self.assertEqual(cli('setup', 'migrate').returncode, 0)
 
+    def test_09_partial_read_indexes_resume_without_replacing_existing_indexes(self):
+        seed_hash = sql('SELECT SHA2(GROUP_CONCAT(id ORDER BY id),256) FROM PpmTemplateVersion')
+        sql('DROP INDEX idx_record_assignment_recent ON PpmRecord')
+        sql("DELETE FROM PpmsSchemaMigration WHERE version='202612010007_read_query_indexes'")
+        self.assertEqual(cli('setup', 'migrate').returncode, 0)
+        indexes = sql("SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics WHERE table_schema=DATABASE() "
+                      "AND index_name IN ('idx_record_assignment_recent','idx_personnel_form_page','idx_trace_record_status','idx_trace_source_active')")
+        self.assertEqual(indexes, '4')
+        self.assertEqual(sql('SELECT SHA2(GROUP_CONCAT(id ORDER BY id),256) FROM PpmTemplateVersion'), seed_hash)
+        self.assertEqual(cli('setup', 'migrate').returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main(argv=[__file__] + TEST_ARGS, verbosity=2)

@@ -1,3 +1,5 @@
+import { watchOfflineAccess } from "./offline-view.js";
+import { downloadRecovery } from "./workspace-account.js";
 import {
   el,
   button,
@@ -86,6 +88,7 @@ export function openRecord(app, { form, context, template, view = null }) {
     saving = false,
     pendingRequest = null,
     closed = false,
+    accessBlocked = false,
     conflicted = view?.status === "CONFLICT";
   const localStatus = el(
     "span",
@@ -273,6 +276,7 @@ export function openRecord(app, { form, context, template, view = null }) {
       field("Lot identifier", lot),
     ),
   );
+  const accessLabel = el("small", { class: "muted", role: "status" });
   const syncNotice = mobile
     ? el(
         "div",
@@ -282,6 +286,7 @@ export function openRecord(app, { form, context, template, view = null }) {
           {},
           "Changes are encrypted on this device. “Synced” appears only after server confirmation.",
         ),
+        accessLabel,
         button("Sync now", () => synchronize(), { small: true, glyph: "sync" }),
       )
     : null;
@@ -370,7 +375,7 @@ export function openRecord(app, { form, context, template, view = null }) {
     return mutation;
   }
   async function save(submit) {
-    if (saving) return;
+    if (saving || accessBlocked) return;
     if (!productionDate.value || !area.value) {
       showError(new Error("Select a production date and area assignment"));
       editorMeta.open = true;
@@ -398,6 +403,7 @@ export function openRecord(app, { form, context, template, view = null }) {
     try {
       if (mobile) {
         await persist(true);
+        await app.store.assertFormAccess(form.id);
         const queueContext = {
           ppmFormId: form.id,
           deviceId: context.deviceId,
@@ -408,7 +414,7 @@ export function openRecord(app, { form, context, template, view = null }) {
           editorSessionId,
           expectedLocalEditVersion,
         };
-        const prior = (await app.store.list("queue")).some(
+        const prior = (await app.store.list("queue", { recordId: record.id })).some(
           (q) =>
             q.mutation.recordId === record.id &&
             q.mutation.operationType === "CREATE_DRAFT",
@@ -510,10 +516,10 @@ export function openRecord(app, { form, context, template, view = null }) {
       if (conflicted) renderConflict();
     } finally {
       saving = false;
-      saveButton.disabled = !editable || conflicted;
-      submitButton.disabled = !editable || conflicted;
-      renderer.root.inert = !!pendingRequest;
-      editorMeta.inert = !!pendingRequest;
+      saveButton.disabled = !editable || conflicted || accessBlocked;
+      submitButton.disabled = !editable || conflicted || accessBlocked;
+      renderer.root.inert = !!pendingRequest || accessBlocked;
+      editorMeta.inert = !!pendingRequest || accessBlocked;
     }
   }
   function handleResponse(
@@ -780,7 +786,7 @@ export function openRecord(app, { form, context, template, view = null }) {
     );
   }
   const syncListener = async () => {
-    if (closed || !mobile) return;
+    if (closed || !mobile || accessBlocked) return;
     const latest = await app.store.get("records", record.id);
     if (latest) {
       applyLocalSnapshot(latest);
@@ -794,7 +800,49 @@ export function openRecord(app, { form, context, template, view = null }) {
     }
   };
   window.addEventListener("beforeunload", beforeUnload);
+  const stopAccessWatch = mobile ? watchOfflineAccess({
+    store: app.store,
+    formId: form.id,
+    onAllowed: (access) => {
+      accessLabel.textContent = `Offline access until ${new Date(access.expiresAt).toLocaleString()}`;
+    },
+    onDenied: async (access) => {
+      if (closed || accessBlocked || app.closingSession) return;
+      accessBlocked = true;
+      autosave.cancel();
+      renderer.root.inert = editorMeta.inert = true;
+      saveButton.disabled = submitButton.disabled = true;
+      app.api.cancelPending?.({ exceptScope: "sync" });
+      for (const dialog of document.querySelectorAll("dialog.dialog[open]")) dialog.close();
+      for (const child of app.main.children) child.hidden = true;
+      // Exit native/fallback fullscreen so expiry cannot leave the old document
+      // exposed above the renewal notice. Data remains in this editor until saved.
+      viewport.destroy();
+      const detail = el("p", {}, "Your local work is retained. Reconnect to renew form access, or download an encrypted recovery copy.");
+      const panel = el("section", { class: "panel", role: "alert" },
+        el("h1", {}, "Offline access needs renewal"), detail,
+        button("Reconnect and renew access", async () => {
+          if (!app.api.token || !navigator.onLine) { app.signInOnline(); return; }
+          try {
+            await app.flushCurrent?.();
+            await app.formContext(form);
+            await app.editRecord(record.id, form);
+          } catch (error) { showError(error); }
+        }, { kind: "primary" }),
+        button("Download encrypted recovery copy", () => downloadRecovery(app).catch(showError), { glyph: "download" }),
+        button("Back to forms", () => app.navigate("forms"), { glyph: "back" }));
+      panel.dataset.accessReason = access.code || "OFFLINE_ACCESS_EXPIRED";
+      panel.dataset.recordId = record.id;
+      app.main.append(panel);
+      try {
+        if (dirty && app.pendingNavigation) await persist(true);
+      } catch {
+        detail.textContent = "Local saving failed. Keep this tab open and reconnect before leaving; the buffered draft remains in this session.";
+      }
+    },
+  }) : () => {};
   app.cleanup = () => {
+    stopAccessWatch();
     autosave.cancel();
     app.flushCurrent = null;
     closed = true;
@@ -810,7 +858,7 @@ export function openRecord(app, { form, context, template, view = null }) {
         try {
           await persist(true);
         } finally {
-          renderer.root.inert = editorMeta.inert = false;
+          renderer.root.inert = editorMeta.inert = accessBlocked;
         }
       }
     : null;
@@ -962,10 +1010,11 @@ function reviewRecord(app, record, reference, onUpdated) {
     el(
       "div",
       { class: "field-grid" },
-      field("Reviewer name", name),
+      field("Reviewer name", name, "Printed reference name. The signed-in account is recorded separately."),
       field("Position", position),
     ),
     field("Remarks", remarks),
+    el("p", { class: "muted" }, `Recorded by account: ${app.user.displayName} (@${app.user.username}) · ${app.user.role.toLowerCase().replaceAll("_", " ")}`),
   );
   const d = modal("Review reference", form);
   d.querySelector(".dialog-actions").append(

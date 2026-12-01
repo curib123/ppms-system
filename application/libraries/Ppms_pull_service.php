@@ -39,10 +39,15 @@ class Ppms_pull_service
             $zone = ppms_config('PLANT_TIMEZONE', 'Asia/Manila');
             $limit = isset($input['limit']) ? Ppms_values::integer($input, 'limit', 1, 200) : 100;
             $budget = isset($input['maxBytes']) ? Ppms_values::integer($input, 'maxBytes', 16384, 4194304) : 1048576;
+            if (isset($input['referencePaging']) && !is_bool($input['referencePaging'])) { throw new Ppms_problem('INVALID_BOOTSTRAP_CAPABILITY'); }
+            $referencePaging = $input['referencePaging'] ?? FALSE;
             if (isset($input['pageToken'])) {
                 $state = $this->devices->verify($input['pageToken'], 'bootstrap');
                 foreach ($context + array('userId' => $actor['id']) as $key => $value) {
                     if (($state[$key] ?? NULL) !== $value) { throw new Ppms_problem('BOOTSTRAP_PROOF_MISMATCH', 403); }
+                }
+                if (isset($state['referencePaging']) && $state['referencePaging'] !== $referencePaging) {
+                    throw new Ppms_problem('BOOTSTRAP_PROOF_MISMATCH', 403);
                 }
                 foreach ($state['streams'] as $stream) { $this->sourceAccess($form, $stream['id']); }
             } else {
@@ -57,7 +62,25 @@ class Ppms_pull_service
                     'recordsAfter' => '', 'recordsDone' => FALSE, 'templatesAfter' => '', 'templatesDone' => FALSE,
                     'streams' => $streams, 'expiresAt' => time() + 3600);
             }
-            $records = array(); $templates = array(); $outputs = array(); $count = 0; $bytes = 0; $full = FALSE;
+            $state['referencePaging'] = $referencePaging;
+            // Old, still-valid page tokens can finish on the upgraded server.
+            // Reference collections share the same bounded delivery as records;
+            // a snapshot is incomplete until every assignment/person is stored.
+            $state += array('assignmentsAfter' => '', 'assignmentsDone' => FALSE, 'personnelAfter' => '', 'personnelDone' => FALSE);
+            $records = array(); $templates = array(); $outputs = array(); $assignments = array(); $personnel = array();
+            $count = 0; $bytes = 0; $full = FALSE;
+            if (!$referencePaging) {
+                // An already-open old shell replaces these arrays on every page.
+                // Keep its complete metadata contract until the client updates;
+                // never silently give it an incomplete assignment/personnel list.
+                $assignments = $this->assignmentRows($form, '', 201);
+                $personnel = $this->personnelRows($form, '', 201);
+                if (count($assignments) > 200 || count($personnel) > 200) {
+                    throw new Ppms_problem('CLIENT_UPDATE_REQUIRED', 426, array('capability' => 'referencePaging',
+                        'message' => 'Save your work, close all PPMS windows and reopen to download complete form assignments. Do not clear site data.'));
+                }
+                $state['assignmentsDone'] = TRUE; $state['personnelDone'] = TRUE;
+            }
             $append = function ($item, &$destination) use (&$count, &$bytes, &$full, $limit, $budget) {
                 $size = strlen(Ppms_values::json($item));
                 if ($size > 4194304) { throw new Ppms_problem('SYNC_ITEM_TOO_LARGE', 413); }
@@ -85,6 +108,22 @@ class Ppms_pull_service
                 }
                 if (!$full) { $state['templatesDone'] = TRUE; }
             }
+            if (!$full && !$state['assignmentsDone']) {
+                $rows = $this->assignmentRows($form, $state['assignmentsAfter'], $limit + 1);
+                foreach ($rows as $row) {
+                    if (!$append($row, $assignments)) { break; }
+                    $state['assignmentsAfter'] = $row['id'];
+                }
+                if (!$full) { $state['assignmentsDone'] = TRUE; }
+            }
+            if (!$full && !$state['personnelDone']) {
+                $rows = $this->personnelRows($form, $state['personnelAfter'], $limit + 1);
+                foreach ($rows as $row) {
+                    if (!$append($row, $personnel)) { break; }
+                    $state['personnelAfter'] = $row['id'];
+                }
+                if (!$full) { $state['personnelDone'] = TRUE; }
+            }
             foreach ($state['streams'] as &$stream) {
                 $outputs[$stream['id']] = array();
                 if ($full || $stream['done']) { continue; }
@@ -96,7 +135,7 @@ class Ppms_pull_service
                 if (!$full) { $stream['done'] = TRUE; }
             }
             unset($stream);
-            $complete = $state['recordsDone'] && $state['templatesDone'];
+            $complete = $state['recordsDone'] && $state['templatesDone'] && $state['assignmentsDone'] && $state['personnelDone'];
             foreach ($state['streams'] as $stream) { $complete = $complete && $stream['done']; }
             $sources = array();
             foreach ($state['streams'] as $stream) {
@@ -116,13 +155,22 @@ class Ppms_pull_service
             return $context + array('plantTimezone' => $zone, 'recordCacheFrom' => $state['cutoff'],
                 'maxBatchSize' => max(1, min(500, (int) $this->store->setting('sync.batchSize', 50))),
                 'form' => $formView,
-                'areaAssignments' => $this->store->rows('SELECT * FROM AreaPpmAssignment WHERE ppmFormId=? AND isActive=1 ORDER BY id LIMIT 200', array($form)),
-                'personnel' => $this->store->rows('SELECT u.id,u.displayName,u.role,p.canView,p.canCreate,p.canEdit,p.canPublish FROM PersonnelPpmAssignment p
-                    JOIN User u ON u.id=p.userId WHERE p.ppmFormId=? AND p.isActive=1 AND u.accountStatus=\'ACTIVE\' ORDER BY u.id LIMIT 200', array($form)),
+                'referencePaging' => $referencePaging, 'areaAssignments' => $assignments, 'personnel' => $personnel,
                 'templates' => $templates, 'records' => $records, 'connections' => $connections, 'sources' => $sources,
                 'hasMore' => !$complete, 'pageToken' => $nextPageToken,
                 'offlineMaxAccessHours' => (int) $this->store->setting('offline.maxAccessHours', 24));
         });
+    }
+    private function assignmentRows($form, $after, $limit)
+    {
+        return $this->store->rows('SELECT a.* FROM AreaPpmAssignment a JOIN ProductionArea p ON p.id=a.areaId
+            WHERE a.ppmFormId=? AND a.isActive=1 AND p.status=\'ACTIVE\' AND a.id>? ORDER BY a.id LIMIT ?', array($form, $after, $limit));
+    }
+    private function personnelRows($form, $after, $limit)
+    {
+        return $this->store->rows('SELECT u.id,u.displayName,u.role,p.canView,p.canCreate,p.canEdit,p.canPublish FROM PersonnelPpmAssignment p
+            JOIN User u ON u.id=p.userId WHERE p.ppmFormId=? AND p.isActive=1 AND u.accountStatus=\'ACTIVE\' AND u.id>? ORDER BY u.id LIMIT ?',
+            array($form, $after, $limit));
     }
     public function pull($actor, $input)
     {

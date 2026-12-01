@@ -64,11 +64,12 @@ class Ppms_workflow_service
             }
             $this->store->audit($actor, $action, 'ReviewReference', $id, array('reviewerUserId' => $reviewerId,
                 'reviewerName' => $name, 'reviewerPosition' => $position, 'status' => $status, 'remarks' => $remarks,
+                'reviewerAccount' => $this->auth->publicUser($reviewer), 'recordedByAccount' => $this->auth->publicUser($this->auth->user($actor['id'])),
                 'version' => $version, 'reviewedRevisionNo' => $base), array('recordId' => $id, 'ppmFormId' => $form, 'baseRevisionNo' => $base));
             if ($record['createdById'] !== $actor['id']) {
                 $this->store->insert('Notification', array('id' => Ppms_values::id(), 'recipientId' => $record['createdById'],
                     'type' => 'WORKFLOW', 'severity' => 'INFO', 'title' => 'Form review updated',
-                    'message' => $name.' marked the review '.strtolower(str_replace('_', ' ', $status)).'.',
+                    'message' => $this->auth->user($actor['id'])['displayName'].' recorded the review '.strtolower(str_replace('_', ' ', $status)).'.',
                     'entityType' => 'PpmRecord', 'entityId' => $id, 'dedupeKey' => 'review:'.$id.':'.$version));
             }
             $view = $this->records->view($actor, $id);

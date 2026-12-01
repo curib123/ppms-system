@@ -24,6 +24,7 @@ class Ppms_form_service
         }
         $items = array();
         foreach ($forms as $form) {
+            $form['plantTimezone'] = ppms_config('PLANT_TIMEZONE', 'Asia/Manila');
             // Concurrent devices share form definitions, never a last-writer
             // pointer. Clients select their own device's versioned membership.
             $form['leases'] = $leases[$form['id']] ?? array();

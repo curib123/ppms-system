@@ -38,7 +38,7 @@ pinch, pan and fullscreen behavior must be accepted on the deployment's devices.
 
 ## Requirements
 
-- PHP with `mysqli`, `mbstring` and `ctype`.
+- PHP with `mysqli`, `mbstring` and `ctype`; OpenSSL AES-GCM for optional authenticator sign-in.
 - An InnoDB MySQL or MariaDB server. The CI matrix targets PHP 8.3 / MariaDB 10.11,
   PHP 8.4 / MariaDB 11.8 and PHP 8.4 / MySQL 8.4.
 - Apache with `mod_rewrite`, another server configured with `public/` as its only
@@ -46,9 +46,9 @@ pinch, pan and fullscreen behavior must be accepted on the deployment's devices.
 - Python 3 for administration helpers and tests. Node 24 and npm are needed only
   for development tests; the applications have no production Node build step.
 
-Local verification uses PHP 8.4.27 and MariaDB 11.8.6. The declared backend matrix,
-native Chromium offline storage, application browser scenarios and backup/restore
-checks have passing results linked in [the acceptance map](docs/audit-remediation.md).
+Option B local verification uses PHP 8.4.27 and MariaDB 11.8.9. Earlier baseline
+acceptance is in [the acceptance map](docs/audit-remediation.md); current changes
+and validation scope are in [Option B implementation](docs/option-b-implementation.md).
 See [the operational guide](docs/operations.md) for release and device acceptance.
 
 ## New installation

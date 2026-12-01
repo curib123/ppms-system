@@ -22,7 +22,8 @@ import {
 import { fieldsOf, walkFields, clone } from "./schema.js";
 import { FormRenderer } from "./renderer.js";
 import { DocumentViewport } from "./viewport.js";
-import { SyncEngine } from "./offline.js";
+import { SyncEngine, isUnattemptedReconciliation } from "./offline.js";
+import { connectDevice, downloadRecovery, storageNotice } from "./workspace-account.js";
 
 const roles = ["ADMIN", "PERSONNEL", "FSQA", "SUPERVISOR", "PLANT_MANAGER"];
 export async function showPeople(app) {
@@ -776,8 +777,10 @@ async function mobileSync(app) {
   const list = el("div"),
     summary = el("div", { class: "metric-row" });
   const reload = async () => {
-    const records = await app.store.listRecords();
-    const queue = await app.store.list("queue");
+    const counts = new Map();
+    for await (const { value: record } of app.store.scan("records"))
+      counts.set(record.status, (counts.get(record.status) || 0) + 1);
+    const queue = await app.store.pendingQueue();
     summary.replaceChildren();
     for (const state of [
       "SAVED_LOCALLY",
@@ -790,7 +793,7 @@ async function mobileSync(app) {
         el(
           "div",
           { class: "metric" },
-          el("strong", {}, records.filter((r) => r.status === state).length),
+          el("strong", {}, counts.get(state) || 0),
           el("span", {}, state.toLowerCase().replaceAll("_", " ")),
         ),
       );
@@ -815,7 +818,7 @@ async function mobileSync(app) {
               ? el(
                   "p",
                   { class: "inline-error" },
-                  errorMessage(item.error || item.outcome),
+                  errorMessage(typeof item.error === "string" ? { error: item.error } : item.error || item.outcome),
                 )
               : null,
           ),
@@ -861,10 +864,7 @@ async function mobileSync(app) {
                 { small: true, glyph: "sync" },
               )
             : null,
-          item.outcome?.status === "REJECTED" ||
-            (!item.batchId &&
-              item.error?.error ===
-                "DEVICE_ASSIGNMENT_CHANGED_RECONCILIATION_REQUIRED")
+          item.outcome?.status === "REJECTED" || isUnattemptedReconciliation(item)
             ? button(
                 "Reconcile and queue",
                 () => reconcileRejected(app, item, reload),
@@ -907,6 +907,7 @@ async function mobileSync(app) {
       [button("Sync now", sync, { kind: "primary", glyph: "sync" })],
     ),
     summary,
+    storageNotice(app),
     el("section", { class: "panel" }, el("h2", {}, "Pending work"), list),
     el(
       "section",
@@ -921,18 +922,7 @@ async function mobileSync(app) {
         "Download encrypted recovery copy",
         async () => {
           try {
-            const data = await app.store.exportVault();
-            const url = URL.createObjectURL(
-              new Blob([JSON.stringify(data)], { type: "application/json" }),
-            );
-            const a = el("a", {
-              href: url,
-              download: `ppms-encrypted-recovery-${new Date().toISOString().slice(0, 10)}.json`,
-            });
-            document.body.append(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            await downloadRecovery(app);
           } catch (error) {
             showError(error);
           }
@@ -949,53 +939,6 @@ async function mobileSync(app) {
   document.addEventListener("ppms-sync-status", listener);
   app.cleanup = () =>
     document.removeEventListener("ppms-sync-status", listener);
-}
-function connectDevice(app) {
-  const id = textInput(app.device?.id || "", { required: true }),
-    token = textInput("", {
-      type: "password",
-      required: true,
-      minLength: 64,
-      maxLength: 64,
-      autoComplete: "off",
-    });
-  const form = el(
-    "form",
-    {},
-    field("Device identifier", id),
-    field("New device credential", token),
-    el(
-      "p",
-      { class: "muted" },
-      "Use the credential supplied by your administrator. Pending requests retain their original identities and may need reconciliation.",
-    ),
-  );
-  const d = modal("Reconnect mobile device", form);
-  d.querySelector(".dialog-actions").append(
-    button(
-      "Save credential",
-      async () => {
-        if (!form.reportValidity()) return;
-        try {
-          app.device = {
-            ...app.device,
-            id: id.value,
-            deviceToken: token.value,
-          };
-          await app.store.put("settings", "device", app.device);
-          token.value = "";
-          d.close();
-          app.forms = (await app.api.request("/forms")).items;
-          notify(
-            "Credential stored securely. Open your assigned form to reconnect.",
-          );
-        } catch (error) {
-          showError(error);
-        }
-      },
-      { kind: "primary" },
-    ),
-  );
 }
 function recoverBatch(app, batch, onDone) {
   const reason = textInput("", { required: true });

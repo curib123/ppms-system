@@ -20,11 +20,15 @@ import {
   debounce,
   confirmAction,
 } from "./ui.js";
-import { OfflineStore, SyncEngine } from "./offline.js";
+import { OfflineStore, NEW_PASSPHRASE_MIN_LENGTH } from "./offline.js";
+import { refreshForms, loadFormContext, closeWorkspaceSession } from "./workspace-session.js";
 import { createUuid } from "./uuid.js";
-import { getThemePreference, isDarkTheme, setThemePreference } from "./theme.js";
+import { isDarkTheme, setThemePreference } from "./theme.js";
+import { reconnectAccount, prepareDevice, showDeviceSetup, showAccount, otpInput } from "./workspace-account.js";
 import { FormBuilder } from "./builder.js";
 import { openRecord } from "./records.js";
+import { showRecordList } from "./record-list.js";
+import { showTraceTree } from "./trace-view.js";
 import {
   showPeople,
   showSettings,
@@ -115,8 +119,9 @@ export class Workspace {
         autoComplete: "off",
         minLength: 8,
         required: this.mode === "mobile",
-        placeholder: "At least 8 characters",
+        placeholder: `New vault: at least ${NEW_PASSPHRASE_MIN_LENGTH} characters`,
       });
+    const otp = otpInput();
     const error = el("p", { class: "inline-error", role: "alert" });
     const form = el(
       "form",
@@ -147,11 +152,12 @@ export class Workspace {
       ),
       field("Username", username),
       field("Password", password),
+      field("Authenticator or recovery code", otp, "Required only when two-step verification is enabled."),
       this.mode === "mobile"
         ? field(
             "Offline unlock passphrase",
             passphrase,
-            "Protects records stored on this device. Use the same passphrase each time. It cannot be reset without losing access to unsynced local data.",
+            `New vaults need at least ${NEW_PASSPHRASE_MIN_LENGTH} characters; several unrelated words are easier to remember. Existing vaults keep their original passphrase. It cannot be reset without losing access to unsynced local data.`,
           )
         : null,
       error,
@@ -196,9 +202,10 @@ export class Workspace {
         const user = await this.api.login(
           username.value.trim(),
           password.value,
+          otp.value.trim(),
         );
         this.user = user;
-        password.value = "";
+        password.value = otp.value = "";
         if (this.mode === "mobile") {
           this.store = await OfflineStore.open({
             userId: user.id,
@@ -300,75 +307,10 @@ export class Workspace {
     input.click();
   }
   signInOnline() {
-    if (!this.user) {
-      this.login();
-      return;
-    }
-    const password = textInput("", {
-      type: "password",
-      autoComplete: "current-password",
-      required: true,
-    });
-    const form = el(
-      "form",
-      {},
-      field("Username", textInput(this.user.username, { readOnly: true })),
-      field("Password", password),
-    );
-    const d = modal("Reconnect your account", form);
-    const submit = async () => {
-      if (!form.reportValidity()) return;
-      try {
-        const user = await this.api.login(this.user.username, password.value);
-        password.value = "";
-        if (user.id !== this.user.id) {
-          this.api.token = null;
-          throw new Error("Sign in using the original record author account");
-        }
-        this.user = user;
-        this.forms = (await this.api.request("/forms")).items;
-        this.updateConnection();
-        d.close();
-        if (
-          this.activeForm &&
-          this.forms.some((f) => f.id === this.activeForm.id)
-        )
-          await this.formContext(
-            this.forms.find((f) => f.id === this.activeForm.id),
-          );
-        if (this.engine) await this.engine.sync();
-        notify("Account reconnected");
-      } catch (error) {
-        showError(error);
-      }
-    };
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      submit();
-    });
-    d.querySelector(".dialog-actions").append(
-      button("Sign in and synchronize", submit, { kind: "primary" }),
-    );
+    return reconnectAccount(this);
   }
   async prepareDevice() {
-    this.device = await this.store.get("settings", "device");
-    if (this.device?.deviceToken) return;
-    const key = "ppms-device-uuid:" + this.user.id;
-    let deviceUuid = localStorage.getItem(key);
-    if (!deviceUuid) {
-      deviceUuid = createUuid();
-      localStorage.setItem(key, deviceUuid);
-    }
-    const device = await this.api.request("/devices", {
-      method: "POST",
-      body: { deviceUuid, displayName: `${this.user.displayName} · mobile` },
-    });
-    if (!device.deviceToken)
-      throw new Error(
-        "This device needs credential recovery. Ask an administrator to rotate its credential, then reconnect it.",
-      );
-    this.device = device;
-    await this.store.put("settings", "device", device);
+    return prepareDevice(this);
   }
   async enter() {
     this.cleanup?.();
@@ -376,18 +318,13 @@ export class Workspace {
     this.shell();
     try {
       if (this.api.token) {
-        const result = await this.api.request("/forms");
-        this.forms = result.items || [];
-        if (this.store) {
-          for (const form of this.forms)
-            await this.store.put("forms", form.id, form);
-        }
-      } else this.forms = await this.store.list("forms");
+        await refreshForms(this);
+      } else this.forms = (await this.store.list("forms")).filter((form) => !form.accessRevoked);
       await this.showForms();
     } catch (error) {
       showError(error);
       if (this.store) {
-        this.forms = await this.store.list("forms");
+        this.forms = (await this.store.list("forms")).filter((form) => !form.accessRevoked);
         await this.showForms();
       } else
         this.main.append(
@@ -475,7 +412,7 @@ export class Workspace {
         this.installButton,
         button(
           this.api.token ? "Lock workspace" : "Sign in online",
-          () => this.lockOrLogin(),
+          () => this.api.token ? this.lockOrLogin() : this.signInOnline(),
           { glyph: this.api.token ? "lock" : "logout" },
         ),
       ),
@@ -533,31 +470,18 @@ export class Workspace {
     );
   }
   async lockOrLogin() {
-    if (
-      this.pendingNavigation &&
-      !(await confirmAction(
-        "Leave this form?",
-        "Save your current changes before locking the workspace.",
-        "Leave without saving",
-      ))
-    )
-      return;
+    if (this.closingSession) return;
+    if (this.pendingNavigation && !(await confirmAction(
+      "Leave this form?",
+      "Save your current changes before locking the workspace.",
+      "Leave without saving",
+    ))) return;
     try {
-      await this.flushCurrent?.();
+      await closeWorkspaceSession(this, appHost);
+      this.login();
     } catch (error) {
       showError(error);
-      return;
     }
-    this.cleanup?.();
-    this.cleanup = null;
-    this.engine?.stop();
-    if (this.api.token) await this.api.logout().catch(() => {});
-    this.store?.lock();
-    this.store = null;
-    this.device = null;
-    this.user = null;
-    this.pendingNavigation = false;
-    this.login();
   }
   async navigate(page) {
     if (
@@ -692,133 +616,8 @@ export class Workspace {
       );
     render();
   }
-  async formContext(form, { bootstrap = true } = {}) {
-    if (this.mode === "mobile") {
-      const cached = await this.store.get(
-        "settings",
-        "form-context:" + form.id,
-      );
-      if (this.api.token && navigator.onLine && this.device) {
-        const live =
-          (await this.api.request("/forms")).items.find(
-            (f) => f.id === form.id,
-          ) || form;
-        Object.assign(form, live);
-        const membership =
-          (form.leases || []).find(
-            (lease) => lease.deviceId === this.device.id && !lease.revokedAt,
-          ) ||
-          (form.deviceId === this.device.id && !form.leaseRevokedAt
-            ? { deviceId: form.deviceId, leaseVersion: form.leaseVersion }
-            : null);
-        if (!membership)
-          throw new Error(
-            "This device is not authorized for this form. Ask an administrator to authorize the device shown in Device setup.",
-          );
-        const grant = await this.api.request("/sync/grants", {
-          method: "POST",
-          deviceToken: this.device.deviceToken,
-          body: {
-            ppmFormId: form.id,
-            deviceId: this.device.id,
-            leaseVersion: Number(membership.leaseVersion),
-          },
-        });
-        const config = {
-          user: this.user,
-          deviceId: this.device.id,
-          deviceToken: this.device.deviceToken,
-          leaseVersion: Number(membership.leaseVersion),
-          ppmFormId: form.id,
-          authorProof: grant.authorProof,
-          plantTimezone: "Asia/Manila",
-        };
-        this.engine?.stop();
-        this.engine = new SyncEngine({
-          store: this.store,
-          request: (p, o) => this.api.request(p, o),
-          onStatus: () => this.updateSyncStatus(),
-        });
-        await this.engine.configure(config);
-        if (bootstrap || !cached) await this.engine.bootstrap();
-        const cachedForm = (await this.store.get("forms", form.id)) || form;
-        const templates = (await this.store.list("templates")).filter(
-          (t) => t.ppmFormId === form.id,
-        );
-        const connections =
-          (await this.store.get("connections", form.id)) || [];
-        const outputs = (await this.store.list("outputs")).filter(
-          (o) => o.targetPpmFormId === form.id,
-        );
-        const context = {
-          ...cached,
-          ...config,
-          grant,
-          form: { ...cachedForm, ...form },
-          templates,
-          connections,
-          outputs,
-          areaAssignments: cachedForm.areaAssignments || form.assignments || [],
-          personnel: cachedForm.personnel || [],
-          permissions: form.permissions,
-          plantTimezone: cachedForm.plantTimezone || config.plantTimezone,
-        };
-        await this.store.put("settings", "form-context:" + form.id, context);
-        this.context = context;
-        this.engine.start();
-        return context;
-      }
-      if (!cached)
-        throw new Error(
-          "Open this form while online once to prepare it for offline entry",
-        );
-      this.engine?.stop();
-      this.engine = new SyncEngine({
-        store: this.store,
-        request: (p, o) => this.api.request(p, o),
-        onStatus: () => this.updateSyncStatus(),
-      });
-      await this.engine.configure({ ...cached, user: this.user });
-      const freshTemplates = (await this.store.list("templates")).filter(
-        (t) => t.ppmFormId === form.id,
-      );
-      const freshOutputs = (await this.store.list("outputs")).filter(
-        (o) => o.targetPpmFormId === form.id,
-      );
-      this.context = {
-        ...cached,
-        templates: freshTemplates.length ? freshTemplates : cached.templates,
-        outputs: freshOutputs,
-        connections:
-          (await this.store.get("connections", form.id)) || cached.connections,
-      };
-      return this.context;
-    }
-    const [templates, assignments, traceInputs] = await Promise.all([
-      this.api.request(`/forms/${form.id}/templates`),
-      this.api.request(`/forms/${form.id}/assignments`),
-      this.api.request(`/forms/${form.id}/trace-inputs`),
-    ]);
-    if (
-      form.activeTemplateId &&
-      !templates.items.some((t) => t.id === form.activeTemplateId)
-    )
-      templates.items.push(
-        await this.api.request("/templates/" + form.activeTemplateId),
-      );
-    return {
-      form,
-      templates: templates.items,
-      areaAssignments: assignments.areas.filter(
-        (a) => Number(a.isActive) !== 0 && a.areaStatus !== "INACTIVE",
-      ),
-      permissions: form.permissions,
-      personnel: assignments.personnel,
-      lease: assignments.lease,
-      connections: traceInputs.connections || [],
-      outputs: traceInputs.outputs || [],
-      plantTimezone: "Asia/Manila",
-    };
+  async formContext(form, options) {
+    return loadFormContext(this, form, options);
   }
   async openForm(form) {
     try {
@@ -843,254 +642,7 @@ export class Workspace {
     }
   }
   async showRecords(form = null) {
-    this.currentPage = "records";
-    this.main.dataset.screenLabel = `${this.mode} records`;
-    for (const n of this.nav.children)
-      n.classList.toggle("active", n.dataset.page === "records");
-    this.main.replaceChildren();
-    const chosen = form || this.activeForm;
-    const filter = searchableSelect(
-      [
-        { value: "", label: "All forms" },
-        ...this.forms.map((f) => ({
-          value: f.id,
-          label: f.ppmCode + " · " + f.title,
-        })),
-      ],
-      chosen?.id || "",
-      { "aria-label": "Filter by form" },
-    );
-    const search = searchInput("", {
-      placeholder: "Search record ID, batch or lot…",
-      "aria-label": "Search records",
-    });
-    const status = searchableSelect(
-      [
-        { value: "", label: "All review states" },
-        ...[
-          "PENDING_REVIEW",
-          "UNDER_REVIEW",
-          "APPROVED",
-          "RETURNED_FOR_REVISION",
-        ].map((v) => ({
-          value: v,
-          label: v.toLowerCase().replaceAll("_", " "),
-        })),
-      ],
-      "",
-      { "aria-label": "Filter by review status" },
-    );
-    const result = el("div", { class: "record-list" }),
-      pager = el("div", { class: "pagination" });
-    let page = 1;
-    let offset = 0;
-    const previousOffsets = [];
-    let request = 0;
-    const load = async () => {
-      const seq = ++request;
-      try {
-        let items, total, hasMore, nextOffset;
-        if (this.mode === "mobile") {
-          items = await this.store.listRecords(filter.value || undefined);
-          items = items.filter((i) => (!i.deleted && !i.remoteDeleted) ||
-            ["SAVED_LOCALLY", "PENDING_SYNC", "SYNCING", "FAILED", "CONFLICT"].includes(i.status));
-          if (search.value)
-            items = items.filter((i) =>
-              JSON.stringify([i.id, i.record?.batchNo, i.record?.lotNo])
-                .toLowerCase()
-                .includes(search.value.toLowerCase()),
-            );
-          if (status.value)
-            items = items.filter(
-              (i) =>
-                (i.server?.reviewReference?.status ||
-                  i.reviewReference?.status ||
-                  "PENDING_REVIEW") === status.value,
-            );
-          total = items.length;
-          items = items.slice((page - 1) * 25, page * 25);
-          hasMore = page * 25 < total;
-        } else {
-          const params = new URLSearchParams({
-            offset,
-            limit: 25,
-            summary: true,
-          });
-          if (filter.value) params.set("ppmFormId", filter.value);
-          if (search.value) params.set("q", search.value);
-          if (status.value) params.set("reviewStatus", status.value);
-          const data = await this.api.request("/records?" + params);
-          items = data.items;
-          total = data.total;
-          hasMore = data.hasMore;
-          nextOffset = data.nextOffset;
-        }
-        if (seq !== request) return;
-        result.replaceChildren();
-        if (!items?.length) {
-          result.append(
-            empty(
-              search.value || status.value
-                ? "No matching records"
-                : "No records yet",
-              search.value || status.value
-                ? "Try a different search or review status."
-                : "Create a record using the current published form.",
-              filter.value
-                ? button("New record", () => this.newRecord(filter.value), {
-                    kind: "primary",
-                    glyph: "plus",
-                  })
-                : null,
-            ),
-          );
-          pager.replaceChildren();
-          return;
-        }
-        const table = el("table", { class: "data-table" });
-        table.append(
-          el(
-            "thead",
-            {},
-            el(
-              "tr",
-              {},
-              ...[
-                "Record",
-                "Form",
-                "Production date",
-                "Review",
-                "Sync / version",
-                "",
-              ].map((x) => el("th", { scope: "col" }, x)),
-            ),
-          ),
-        );
-        const body = el("tbody");
-        for (const item of items) {
-          const record = item.record || item,
-            formRow = this.forms.find(
-              (f) => f.id === (record.ppmFormId || item.ppmFormId),
-            );
-          const review = item.reviewReference || item.server?.reviewReference;
-          body.append(
-            el(
-              "tr",
-              {},
-              el(
-                "td",
-                {},
-                el(
-                  "strong",
-                  {},
-                  record.batchNo || record.lotNo || record.id.slice(0, 12),
-                ),
-                el("small", {}, record.id),
-              ),
-              el("td", {}, formRow?.ppmCode || "—"),
-              el(
-                "td",
-                {},
-                String(record.productionDate || "").slice(0, 10) || "—",
-              ),
-              el("td", {}, badge(review?.status || "PENDING_REVIEW")),
-              el(
-                "td",
-                {},
-                this.mode === "mobile"
-                  ? badge(item.status || "SYNCED")
-                  : el(
-                      "span",
-                      {},
-                      `Revision ${record.currentRevisionNo || item.serverRevisionNo || 1}`,
-                    ),
-              ),
-              el(
-                "td",
-                {},
-                button(
-                  "Open",
-                  () => this.editRecord(record.id, formRow, item),
-                  { small: true, glyph: "arrow" },
-                ),
-              ),
-            ),
-          );
-        }
-        table.append(body);
-        result.append(el("div", { class: "data-table-scroll" }, table));
-        pager.replaceChildren(
-          button(
-            "Previous",
-            () => {
-              page--;
-              if (this.mode !== "mobile") offset = previousOffsets.pop() ?? 0;
-              load();
-            },
-            { small: true, disabled: page === 1 },
-          ),
-          el("span", {}, `${total} records · view ${page}`),
-          button(
-            "Next",
-            () => {
-              page++;
-              if (this.mode !== "mobile") {
-                previousOffsets.push(offset);
-                offset = nextOffset;
-              }
-              load();
-            },
-            { small: true, disabled: !hasMore },
-          ),
-        );
-      } catch (error) {
-        if (seq === request) {
-          result.replaceChildren(
-            empty("Unable to load records", errorMessage(error)),
-          );
-          showError(error);
-        }
-      }
-    };
-    for (const c of [filter, status])
-      c.addEventListener("change", () => {
-        page = 1;
-        offset = 0;
-        previousOffsets.length = 0;
-        load();
-      });
-    search.addEventListener(
-      "input",
-      debounce(() => {
-        page = 1;
-        offset = 0;
-        previousOffsets.length = 0;
-        load();
-      }),
-    );
-    this.main.append(
-      sectionTitle(
-        form ? form.title : "Records",
-        form ? form.ppmCode : "Production entries and review references",
-        [
-          button("New record", () => this.newRecord(filter.value), {
-            kind: "primary",
-            glyph: "plus",
-          }),
-        ],
-      ),
-      el(
-        "div",
-        { class: "filters", role: "search", "aria-label": "Filter records" },
-        search,
-        filter,
-        status,
-      ),
-      result,
-      pager,
-    );
-    this.reloadRecords = load;
-    await load();
+    return showRecordList(this, form);
   }
   async newRecord(formId) {
     if (!formId) {
@@ -1115,12 +667,20 @@ export class Workspace {
       return;
     }
     try {
+      const userId = this.user?.id, store = this.store;
+      const currentSession = () => !this.closingSession && this.user?.id === userId && this.store === store;
       const form = this.forms.find((f) => f.id === formId);
       if (!form) throw new Error("Form is not available");
       const context =
         this.context?.form?.id === formId
           ? this.context
           : await this.formContext(form);
+      if (!currentSession()) return;
+      if (this.mode === "mobile") {
+        await store.assertFormAccess(formId);
+        context.templates = await store.list("templates", { formId });
+      }
+      if (!currentSession()) return;
       const template = context.templates?.find(
         (t) => Number(t.isActive) === 1 && t.publishedAt,
       );
@@ -1135,6 +695,8 @@ export class Workspace {
   }
   async editRecord(id, form, item) {
     try {
+      const userId = this.user?.id, store = this.store;
+      const currentSession = () => !this.closingSession && this.user?.id === userId && this.store === store;
       if (!form) {
         const found = this.forms.find(
           (f) => f.id === (item?.record?.ppmFormId || item?.ppmFormId),
@@ -1151,26 +713,29 @@ export class Workspace {
         this.context?.form?.id === form.id
           ? this.context
           : await this.formContext(form, { bootstrap: false });
+      if (!currentSession()) return;
+      if (this.mode === "mobile") await store.assertFormAccess(form.id);
       const view =
         this.mode === "mobile"
-          ? item || (await this.store.get("records", id))
+          ? item || (await store.get("records", id))
           : await this.api.request("/records/" + id);
       const record = view.record || view.server?.record;
       let template =
         context.templates?.find((t) => t.id === record?.templateVersionId) ||
-        (await this.store?.get("templates", record?.templateVersionId));
+        (await store?.get("templates", record?.templateVersionId));
       if (!template && this.api.token && record?.templateVersionId) {
         template = await this.api.request(
           "/templates/" + record.templateVersionId,
         );
-        if (this.store)
-          await this.store.put("templates", template.id, template);
+        if (store)
+          await store.put("templates", template.id, template);
         context.templates = [...(context.templates || []), template];
       }
       if (!template)
         throw new Error(
           "Pinned template is unavailable. Reconnect and refresh this form before editing.",
         );
+      if (!currentSession()) return;
       this.activeForm = form;
       this.context = context;
       openRecord(this, { form, context, template, view });
@@ -1470,210 +1035,19 @@ export class Workspace {
     );
   }
   async traceTree(output) {
-    try {
-      const tree = await this.api.request(
-        `/trace/outputs/${output.id}/tree?maxNodes=100`,
-      );
-      const nodes = new Map(tree.nodes.map((n) => [n.id, n]));
-      const edges = tree.edges || [];
-      const adjacency = new Map();
-      for (const edge of edges) {
-        if (!adjacency.has(edge.source)) adjacency.set(edge.source, []);
-        adjacency.get(edge.source).push(edge);
-      }
-      const shown = new Set();
-      const build = (id, depth = 0) => {
-        const node = nodes.get(id);
-        if (!node) return null;
-        const item = el("li");
-        const card = el(
-          "div",
-          { class: "trace-node" },
-          el(
-            "div",
-            {},
-            el(
-              "strong",
-              {},
-              node.outputCode || node.recordCode || node.recordId,
-            ),
-            el(
-              "span",
-              {},
-              `${node.ppmCode || node.title || "Production"} · revision ${node.revisionNo || "—"}`,
-            ),
-          ),
-          badge(node.status),
-          button(
-            "Record",
-            () =>
-              this.editRecord(
-                node.recordId,
-                this.forms.find((f) => f.id === node.ppmFormId),
-              ),
-            { small: true },
-          ),
-        );
-        item.append(card);
-        if (shown.has(id)) {
-          item.append(el("small", {}, "Connection already shown above"));
-          return item;
-        }
-        shown.add(id);
-        if (depth < 30 && adjacency.has(id)) {
-          const list = el("ul");
-          for (const edge of adjacency.get(id)) {
-            const child = build(edge.target, depth + 1);
-            if (child) {
-              child.prepend(
-                el(
-                  "span",
-                  { class: "trace-edge-label" },
-                  edge.inputPath || "Connected output",
-                ),
-              );
-              list.append(child);
-            }
-          }
-          item.append(list);
-        }
-        return item;
-      };
-      const panel = el(
-        "div",
-        { class: "trace-tree" },
-        el(
-          "p",
-          { class: "muted" },
-          "Arrows follow source outputs into dependent production records.",
-        ),
-        tree.truncated
-          ? el(
-              "p",
-              { class: "notice" },
-              "This view reached its node limit. Open a connected output to continue.",
-            )
-          : null,
-      );
-      const roots = tree.nodes.filter(
-        (n) => !edges.some((e) => e.target === n.id),
-      );
-      const list = el("ul");
-      for (const root of roots.length
-        ? roots
-        : [nodes.get(tree.root)].filter(Boolean)) {
-        const branch = build(root.id);
-        if (branch) list.append(branch);
-      }
-      panel.append(list);
-      modal("Trace · " + output.outputCode, panel, [], { wide: true });
-    } catch (error) {
-      showError(error);
-    }
+    return showTraceTree(this, output);
   }
   async deviceSetup() {
-    const id = textInput(this.device?.id || "", { readOnly: true });
-    const note = el(
-      "p",
-      {},
-      "An administrator authorizes this device for its production forms. Keep unsynced records on this device until the server confirms them.",
-    );
-    const d = modal(
-      "Mobile device",
-      el("div", {}, field("Device identifier", id), note),
-    );
-    d.querySelector(".dialog-actions").append(
-      button(
-        "Refresh assignments",
-        async () => {
-          try {
-            this.forms = (await this.api.request("/forms")).items;
-            d.close();
-            await this.showForms();
-            notify("Assignments refreshed");
-          } catch (error) {
-            showError(error);
-          }
-        },
-        { kind: "primary" },
-      ),
-    );
+    return showDeviceSetup(this);
   }
   updateSyncStatus() {
     this.updateConnection();
     document.dispatchEvent(new CustomEvent("ppms-sync-status"));
   }
   account() {
-    const theme = select(
-      [
-        { value: "system", label: "System" },
-        { value: "light", label: "Light" },
-        { value: "dark", label: "Dark" },
-      ],
-      getThemePreference(),
-    );
-    theme.addEventListener("change", () => setThemePreference(theme.value));
-    const content = el(
-      "div",
-      {},
-      el("p", {}, this.user.displayName),
-      el(
-        "p",
-        { class: "muted" },
-        `${this.user.username} · ${this.user.role.toLowerCase().replaceAll("_", " ")}`,
-      ),
-      field("Theme", theme, "Appearance on this device."),
-    );
-    const d = modal("Your account", content);
-    if (this.api.token) {
-      const current = textInput("", {
-          type: "password",
-          autoComplete: "current-password",
-        }),
-        next = textInput("", {
-          type: "password",
-          autoComplete: "new-password",
-          minLength: 12,
-        });
-      content.append(
-        field("Current password", current),
-        field("New password", next),
-      );
-      d.querySelector(".dialog-actions").append(
-        button(
-          "Change password",
-          async () => {
-            try {
-              await this.api.request("/auth/password", {
-                method: "POST",
-                body: {
-                  currentPassword: current.value,
-                  newPassword: next.value,
-                },
-              });
-              d.close();
-              notify(
-                "Password changed. Sign in again if your session was revoked.",
-              );
-            } catch (error) {
-              showError(error);
-            }
-          },
-          { kind: "primary" },
-        ),
-      );
-    }
-    d.querySelector(".dialog-actions").append(
-      button(
-        "Lock workspace",
-        () => {
-          d.close();
-          this.lockOrLogin();
-        },
-        { glyph: "lock" },
-      ),
-    );
+    return showAccount(this);
   }
+
 }
 const workspace = new Workspace();
 workspace.start();
