@@ -500,7 +500,7 @@ class DomainRegressions(unittest.TestCase):
         self.assertEqual(historical['revision']['dataJson']['source'], 'RECOVERY-LOT')
 
 
-    def test_16_record_cursor_is_bound_and_resists_new_row_offset_shifts(self):
+    def test_20_record_cursor_is_bound_and_resists_new_row_offset_shifts(self):
         form = self.new_form({'fields': [{'key': 'value', 'label': 'Value', 'type': 'text'}]})
         records = [self.record(form, {'value': str(n)}, batchNo='LOT%_' + str(n)) for n in range(4)]
         ids = sorted(row['record']['id'] for row in records)
@@ -527,7 +527,7 @@ class DomainRegressions(unittest.TestCase):
         self.assertEqual(substring['total'], 4)
         self.api('GET', '/records?' + urlencode({'searchMode': 'arbitrary'}), expected=422)
 
-    def test_17_summary_review_keeps_account_attribution_separate_from_labels(self):
+    def test_21_summary_review_keeps_account_attribution_separate_from_labels(self):
         form = self.new_form({'fields': [{'key': 'value', 'label': 'Value', 'type': 'text'}]})
         original = self.record(form, {'value': 'review'})
         reviewed = self.api('POST', '/records/' + original['record']['id'] + '/review', {
@@ -546,7 +546,7 @@ class DomainRegressions(unittest.TestCase):
         self.assertNotIn('dataJson', summary['revision'])
         self.assertNotIn('traceLinks', summary)
 
-    def test_18_trace_neighbor_pages_expand_every_exact_revision_branch(self):
+    def test_22_trace_neighbor_pages_expand_every_exact_revision_branch(self):
         source = self.new_form({'fields': [{'key': 'code', 'label': 'Code', 'type': 'text'}]}, [self.external_rule()])
         target = self.new_form({'fields': [{'key': 'source', 'label': 'Source', 'type': 'trace-code'}]},
                                [self.external_rule(path='source'), self.external_rule(key='second', path='source')])
@@ -585,7 +585,7 @@ class DomainRegressions(unittest.TestCase):
         wrong_scope = self.api('GET', base + '?' + urlencode({'mode': 'neighbors', 'direction': 'upstream', 'cursor': cursor}), expected=409)
         self.assertEqual(wrong_scope['error'], 'TRACE_CURSOR_MISMATCH')
 
-    def test_19_trace_budget_overflow_rolls_back_revision_and_all_descendants(self):
+    def test_23_trace_budget_overflow_rolls_back_revision_and_all_descendants(self):
         source = self.new_form({'fields': [{'key': 'code', 'label': 'Code', 'type': 'text'}]}, [self.external_rule()])
         middle = self.new_form({'fields': [{'key': 'source', 'label': 'Source', 'type': 'trace-code'}]}, [self.external_rule(path='source')])
         target = self.new_form({'fields': [{'key': 'source', 'label': 'Source', 'type': 'trace-code'}]})
