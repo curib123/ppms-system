@@ -161,7 +161,7 @@ class SyncRegressions(unittest.TestCase):
         self.assertEqual(self.batch(context, originals)['status'], 'ACCEPTED')
         ids = set(); page_token = None; terminal = None; page_count = 0; crossing = None
         while True:
-            body = dict(context, limit=1)
+            body = dict(context, limit=1, referencePaging=True)
             if page_token:
                 body['pageToken'] = page_token
             page = self.api('POST', '/sync/bootstrap', body, user='alice')
@@ -296,7 +296,7 @@ class SyncRegressions(unittest.TestCase):
             '(' + ','.join([quote(aid), quote(self.area), quote(context['ppmFormId']), 'UTC_TIMESTAMP(3)']) + ')' for aid in sorted(expected_assignments)))
         users, assignments, token, pages = set(), set(), None, 0
         while True:
-            body = dict(context, limit=31, maxBytes=16384)
+            body = dict(context, limit=31, maxBytes=16384, referencePaging=True)
             if token:
                 body['pageToken'] = token
             page = self.api('POST', '/sync/bootstrap', body, user='alice')
@@ -319,6 +319,34 @@ class SyncRegressions(unittest.TestCase):
         self.assertEqual(users, expected_users | {'test-alice', 'test-bob'})
         self.assertEqual(assignments, expected_assignments | {fields['areaPpmAssignmentId']})
         self.assertGreater(pages, 10)
+        outdated = self.api('POST', '/sync/bootstrap', context, user='alice', expected=426)
+        self.assertEqual(outdated['error'], 'CLIENT_UPDATE_REQUIRED')
+        self.assertEqual(outdated['details']['capability'], 'referencePaging')
+
+    def test_11_old_shell_receives_complete_metadata_on_every_bootstrap_page(self):
+        context, fields, proof = self.context(trace=True)
+        mutation = self.mutation('legacy-page-' + secrets.token_hex(6), fields, proof)
+        self.batch(context, [mutation])
+        self.api('PUT', '/forms/' + context['ppmFormId'] + '/access/test-alice',
+                 {'canView': True, 'canCreate': True, 'canEdit': True, 'canPublish': True})
+        self.api('POST', '/records/' + mutation['recordId'] + '/publish', {'baseRevisionNo': 1}, user='alice')
+        token, pages = None, 0
+        while True:
+            body = dict(context, limit=1)
+            if token:
+                body['pageToken'] = token
+            page = self.api('POST', '/sync/bootstrap', body, user='alice')
+            pages += 1
+            self.assertFalse(page['referencePaging'])
+            self.assertEqual({row['id'] for row in page['areaAssignments']}, {fields['areaPpmAssignmentId']})
+            self.assertEqual({row['id'] for row in page['personnel']}, {'test-alice', 'test-bob'})
+            if not page['hasMore']:
+                break
+            token = page['pageToken']
+            changed = self.api('POST', '/sync/bootstrap', dict(body, pageToken=token, referencePaging=True), user='alice', expected=403)
+            self.assertEqual(changed['error'], 'BOOTSTRAP_PROOF_MISMATCH')
+            self.assertLess(pages, 10)
+        self.assertGreaterEqual(pages, 3)
 
 
 if __name__ == '__main__':

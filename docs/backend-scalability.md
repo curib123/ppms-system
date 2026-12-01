@@ -48,12 +48,21 @@ from `Ppms_auth_service.visibleFormIds()` and is not cached across requests.
 
 ## Complete offline bootstrap metadata
 
-Bootstrap pages now include records, templates, area assignments, personnel and
-trace outputs in the same item/byte budget. `referencePaging: true` identifies
-this protocol. `areaAssignments` and `personnel` contain that page's rows, not a
+New clients send `referencePaging: true` on every bootstrap request to include
+records, templates, area assignments, personnel and trace outputs in the same
+item/byte budget. The response echoes this capability. `areaAssignments` and
+`personnel` contain that page's rows, not a
 repeated first 200 entries. Clients must accumulate them by ID across the full
 snapshot and replace their cached reference collections only when `hasMore` is
 false. A partial page never carries a cursor acknowledgement token.
+
+Already-open older shells do not send this capability. They continue receiving
+complete reference arrays on every page, preserving their replacement behavior
+even when the last page contains only trace outputs. Each collection is limited
+to 200 entries for that legacy protocol; larger collections return HTTP 426
+`CLIENT_UPDATE_REQUIRED` with instructions to save work and reopen after closing
+all PPMS windows. They never silently truncate. A signed bootstrap cannot change
+protocol partway through its pages.
 
 Page tokens produced immediately before deployment remain readable; missing
 reference-collection positions start at the beginning. Active assignments whose
